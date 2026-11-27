@@ -21,10 +21,72 @@ CREATE TABLE IF NOT EXISTS ingestion_runs (
     source_url TEXT NOT NULL,
     fetch_status TEXT NOT NULL CHECK (fetch_status IN ('success', 'failed')),
     validation_status TEXT NOT NULL CHECK (validation_status IN ('valid', 'invalid', 'unconfirmed')),
+    prediction_status TEXT NOT NULL DEFAULT 'not_recorded',
+    preview_validation_status TEXT NOT NULL DEFAULT 'not_recorded',
+    result_validation_status TEXT NOT NULL DEFAULT 'not_recorded',
     http_status INTEGER,
     payload_sha256 CHAR(64),
-    raw_payload BYTEA
+    raw_payload BYTEA,
+    validator_version TEXT NOT NULL DEFAULT 'unknown',
+    schema_version TEXT NOT NULL DEFAULT 'unknown',
+    aggregation_version TEXT NOT NULL DEFAULT 'unknown',
+    raw_payload_saved BOOLEAN NOT NULL DEFAULT FALSE,
+    raw_payload_size BIGINT NOT NULL DEFAULT 0,
+    compressed_payload_size BIGINT NOT NULL DEFAULT 0,
+    raw_payload_ref TEXT,
+    raw_payload_root_ref TEXT,
+    persistence_status TEXT NOT NULL DEFAULT 'not_recorded',
+    CONSTRAINT ingestion_runs_prediction_state_v2 CHECK (prediction_status IN ('valid', 'invalid', 'unconfirmed', 'not_recorded')),
+    CONSTRAINT ingestion_runs_preview_state_v2 CHECK (preview_validation_status IN ('valid', 'invalid', 'unconfirmed', 'not_recorded')),
+    CONSTRAINT ingestion_runs_result_state_v2 CHECK (result_validation_status IN ('valid', 'invalid', 'unconfirmed', 'not_recorded')),
+    CONSTRAINT ingestion_runs_persistence_state_v2 CHECK (persistence_status IN ('local_saved', 'postgres_saved', 'partial', 'failed', 'not_saved', 'not_recorded', 'unknown'))
 );
+
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS validator_version TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS schema_version TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS aggregation_version TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS prediction_status TEXT NOT NULL DEFAULT 'not_recorded';
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS preview_validation_status TEXT NOT NULL DEFAULT 'not_recorded';
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS result_validation_status TEXT NOT NULL DEFAULT 'not_recorded';
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS raw_payload_saved BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS raw_payload_size BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS compressed_payload_size BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS raw_payload_ref TEXT;
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS raw_payload_root_ref TEXT;
+ALTER TABLE ingestion_runs ADD COLUMN IF NOT EXISTS persistence_status TEXT NOT NULL DEFAULT 'not_recorded';
+ALTER TABLE ingestion_runs ALTER COLUMN prediction_status SET DEFAULT 'not_recorded';
+ALTER TABLE ingestion_runs ALTER COLUMN preview_validation_status SET DEFAULT 'not_recorded';
+ALTER TABLE ingestion_runs ALTER COLUMN result_validation_status SET DEFAULT 'not_recorded';
+ALTER TABLE ingestion_runs ALTER COLUMN persistence_status SET DEFAULT 'not_recorded';
+
+-- Replace constraints from the first migration version without changing historical rows.
+ALTER TABLE ingestion_runs DROP CONSTRAINT IF EXISTS ingestion_runs_prediction_status_check;
+ALTER TABLE ingestion_runs DROP CONSTRAINT IF EXISTS ingestion_runs_preview_validation_status_check;
+ALTER TABLE ingestion_runs DROP CONSTRAINT IF EXISTS ingestion_runs_result_validation_status_check;
+
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'ingestion_runs'::regclass AND conname = 'ingestion_runs_prediction_state_v2') THEN
+        ALTER TABLE ingestion_runs ADD CONSTRAINT ingestion_runs_prediction_state_v2
+            CHECK (prediction_status IN ('valid', 'invalid', 'unconfirmed', 'not_recorded')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'ingestion_runs'::regclass AND conname = 'ingestion_runs_preview_state_v2') THEN
+        ALTER TABLE ingestion_runs ADD CONSTRAINT ingestion_runs_preview_state_v2
+            CHECK (preview_validation_status IN ('valid', 'invalid', 'unconfirmed', 'not_recorded')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'ingestion_runs'::regclass AND conname = 'ingestion_runs_result_state_v2') THEN
+        ALTER TABLE ingestion_runs ADD CONSTRAINT ingestion_runs_result_state_v2
+            CHECK (result_validation_status IN ('valid', 'invalid', 'unconfirmed', 'not_recorded')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'ingestion_runs'::regclass AND conname = 'ingestion_runs_persistence_state_v2') THEN
+        ALTER TABLE ingestion_runs ADD CONSTRAINT ingestion_runs_persistence_state_v2
+            CHECK (persistence_status IN ('local_saved', 'postgres_saved', 'partial', 'failed', 'not_saved', 'not_recorded', 'unknown')) NOT VALID;
+    END IF;
+END $$;
+
+ALTER TABLE ingestion_runs VALIDATE CONSTRAINT ingestion_runs_prediction_state_v2;
+ALTER TABLE ingestion_runs VALIDATE CONSTRAINT ingestion_runs_preview_state_v2;
+ALTER TABLE ingestion_runs VALIDATE CONSTRAINT ingestion_runs_result_state_v2;
+ALTER TABLE ingestion_runs VALIDATE CONSTRAINT ingestion_runs_persistence_state_v2;
 
 CREATE TABLE IF NOT EXISTS venue_acquisition_history (
     history_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

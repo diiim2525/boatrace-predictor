@@ -21,6 +21,10 @@ jobs:
       PHASE1_DB_WRITE_ENABLED: "false"
       PHASE1_TARGET_DATE: ${{ inputs.target_date }}
       PHASE1_LOCAL_HISTORY_PATH: ${{ runner.temp }}/phase1-output/history.ndjson
+      PHASE1_RAW_DATA_DIR: ${{ runner.temp }}/phase1-output
+      PHASE1_ARTIFACT_NAME: phase1-run-${{ github.run_id }}
+      PHASE1_ARTIFACT_DATA_DIR: ${{ runner.temp }}/phase1-output
+      PHASE1_RAW_DATA_REF: artifact://phase1-run-${{ github.run_id }}
     steps:
       - name: Check out selected ref
         uses: actions/checkout@v4
@@ -31,19 +35,43 @@ jobs:
           python-version: "3.12"
 
       - name: Prepare temporary output
-        run: mkdir -p "$RUNNER_TEMP/phase1-output"
+        run: mkdir -p "$RUNNER_TEMP/phase1-output/raw"
 
       - name: Run local tests with mocked HTTP
         run: python -m unittest discover -s tests -v
 
       - name: Fetch and validate selected target date
         run: python -m boatrace_analyst.cli run --target-date "$PHASE1_TARGET_DATE"
+        continue-on-error: true
+
+      - name: Preserve verification result as job outcome
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/phase1-output/history.ndjson" ]; then
+            read -r STATUS PERSISTENCE < <(python -c 'import json,sys; r=json.loads(open(sys.argv[1], encoding="utf-8").read().splitlines()[-1]); print(r.get("verification_status", "unknown"), r.get("persistence_status", "unknown"))' "$RUNNER_TEMP/phase1-output/history.ndjson")
+            echo "Phase 1 verification status: $STATUS"
+            echo "Phase 1 persistence status: $PERSISTENCE"
+            case "$PERSISTENCE" in
+              local_saved|postgres_saved) ;;
+              *) echo "Unknown or failed persistence state"; exit 4 ;;
+            esac
+            case "$STATUS" in
+              valid) exit 0 ;;
+              invalid) exit 1 ;;
+              unconfirmed) exit 2 ;;
+              fetch_failed) exit 3 ;;
+              *) echo "Unknown validation state"; exit 5 ;;
+            esac
+          else
+            echo "Phase 1 run report was not written"
+            exit 4
+          fi
 
       - name: Upload run report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: phase1-run-${{ github.run_id }}
-          path: ${{ runner.temp }}/phase1-output
+          name: ${{ env.PHASE1_ARTIFACT_NAME }}
+          path: ${{ env.PHASE1_ARTIFACT_DATA_DIR }}
           if-no-files-found: warn
           retention-days: 30

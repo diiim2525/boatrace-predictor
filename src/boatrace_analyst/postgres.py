@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -35,18 +36,31 @@ class PostgresHistoryRepository:
 
     def append(self, result: RunResult, raw_payload: bytes | None) -> str:
         self.ensure_write_enabled()
+        if raw_payload is not None:
+            actual_sha256 = hashlib.sha256(raw_payload).hexdigest()
+            if result.payload_sha256 != actual_sha256:
+                raise ValueError("PostgreSQL raw_payload SHA256 does not match the run record")
         with self._connect() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     """INSERT INTO ingestion_runs
                     (run_id, target_date, requested_at, retrieved_at, source_url,
-                     fetch_status, validation_status, http_status, payload_sha256, raw_payload)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                     fetch_status, validation_status, http_status, payload_sha256, raw_payload,
+                     prediction_status, preview_validation_status, result_validation_status,
+                     validator_version, schema_version, aggregation_version, raw_payload_saved,
+                     raw_payload_size, compressed_payload_size, raw_payload_ref, raw_payload_root_ref,
+                     persistence_status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         result.run_id, result.target_date, result.requested_at,
                         result.retrieved_at, result.source_url, result.fetch_status.value,
                         result.validation_status.value, result.http_status,
-                        result.payload_sha256, raw_payload,
+                        result.payload_sha256, raw_payload, result.prediction_status.value,
+                        result.preview_validation_status.value, result.result_validation_status.value,
+                        result.validator_version,
+                        result.schema_version, result.aggregation_version, result.raw_payload_saved,
+                        result.raw_payload_size, result.compressed_payload_size,
+                        result.raw_payload_ref, result.raw_payload_root_ref, result.persistence_status,
                     ),
                 )
                 for outcome in result.outcomes:
@@ -64,31 +78,19 @@ class PostgresHistoryRepository:
                             outcome.race_count, outcome.calendar_source, outcome.calendar_evidence,
                         ),
                     )
-                for finding in result.findings:
+                for finding in result.finding_aggregates:
                     cursor.execute(
                         """INSERT INTO validation_findings
                         (run_id, scope, severity, code, field_path, message,
                          venue_code, race_number, expected_type, actual_type)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                         (
-                            result.run_id, finding.scope.value, finding.severity.value,
-                            finding.code, finding.field_path, finding.message,
-                            finding.venue_code, finding.race_number,
+                            result.run_id, finding.scope.value, finding.severity,
+                            finding.finding_code,
+                            finding.representative_json_paths[0] if finding.representative_json_paths else finding.field_name,
+                            json.dumps(finding.to_dict(), ensure_ascii=False, separators=(",", ":")),
+                            finding.venue_code, None,
                             finding.expected_type, finding.actual_type,
                         ),
                     )
-                for outcome in result.outcomes:
-                    for finding in outcome.findings:
-                        cursor.execute(
-                            """INSERT INTO validation_findings
-                            (run_id, scope, severity, code, field_path, message,
-                             venue_code, race_number, expected_type, actual_type)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                            (
-                                result.run_id, finding.scope.value, finding.severity.value,
-                                finding.code, finding.field_path, finding.message,
-                                finding.venue_code, finding.race_number,
-                                finding.expected_type, finding.actual_type,
-                            ),
-                        )
-        return "postgres_committed"
+        return "postgres_saved"

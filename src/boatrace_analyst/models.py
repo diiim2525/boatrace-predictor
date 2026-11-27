@@ -38,6 +38,14 @@ class ValidationStatus(TextEnum):
     UNCONFIRMED = "unconfirmed"
 
 
+class PersistenceStatus(TextEnum):
+    LOCAL_SAVED = "local_saved"
+    POSTGRES_SAVED = "postgres_saved"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    NOT_SAVED = "not_saved"
+
+
 class CalendarStatus(TextEnum):
     SCHEDULED = "scheduled"
     NO_EVENT = "no_event"
@@ -86,6 +94,27 @@ class ValidationFinding:
         return {key: _enum_value(value) for key, value in asdict(self).items()}
 
 
+@dataclass(frozen=True)
+class FindingAggregate:
+    finding_code: str
+    field_name: str
+    scope: FindingScope
+    venue_code: int | None
+    parent_object: str
+    expected_type: str | None
+    actual_type: str | None
+    severity: str
+    occurrence_count: int
+    affected_race_count: int
+    unique_path_count: int
+    representative_json_paths: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        result = asdict(self)
+        result["scope"] = self.scope.value
+        return result
+
+
 @dataclass
 class VenueOutcome:
     venue_code: int
@@ -105,8 +134,6 @@ class VenueOutcome:
             return DataStatus.NOT_ATTEMPTED
         if self.fetch_status is FetchStatus.FAILED:
             return DataStatus.FETCH_FAILED
-        if self.validation_status is ValidationStatus.INVALID:
-            return DataStatus.INVALID
         if self.json_presence is JsonPresence.ABSENT:
             return DataStatus.JSON_ABSENT
         if self.json_presence is JsonPresence.PRESENT:
@@ -125,7 +152,6 @@ class VenueOutcome:
             "race_count": self.race_count,
             "calendar_source": self.calendar_source,
             "calendar_evidence": self.calendar_evidence,
-            "findings": [finding.to_dict() for finding in self.findings],
         }
 
 
@@ -142,7 +168,27 @@ class RunResult:
     payload_sha256: str | None
     outcomes: list[VenueOutcome]
     findings: list[ValidationFinding] = field(default_factory=list)
+    finding_aggregates: list[FindingAggregate] = field(default_factory=list)
+    finding_total_occurrences: int = 0
+    prediction_status: ValidationStatus = ValidationStatus.UNCONFIRMED
+    preview_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
+    result_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
     persistence_status: str = "not_saved"
+    validator_version: str = "phase1-validator-3"
+    schema_version: str = "boatraceopenapi-v1"
+    aggregation_version: str = "phase1-finding-groups-2"
+    raw_payload_saved: bool = False
+    raw_payload_size: int = 0
+    compressed_payload_size: int = 0
+    raw_payload_ref: str | None = None
+    raw_payload_root_ref: str | None = None
+    persistence_errors: list[str] = field(default_factory=list)
+
+    @property
+    def verification_status(self) -> str:
+        if self.fetch_status is FetchStatus.FAILED:
+            return "fetch_failed"
+        return str(_enum_value(self.validation_status))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,13 +198,27 @@ class RunResult:
             "requested_at": self.requested_at,
             "retrieved_at": self.retrieved_at,
             "fetch_status": self.fetch_status.value,
-            "validation_status": self.validation_status.value,
+            "verification_status": self.verification_status,
+            "validation_status": _enum_value(self.validation_status),
+            "prediction_status": _enum_value(self.prediction_status),
+            "preview_validation_status": _enum_value(self.preview_validation_status),
+            "result_validation_status": _enum_value(self.result_validation_status),
             "http_status": self.http_status,
             "payload_sha256": self.payload_sha256,
             "persistence_status": self.persistence_status,
+            "validator_version": self.validator_version,
+            "schema_version": self.schema_version,
+            "aggregation_version": self.aggregation_version,
+            "raw_payload_saved": self.raw_payload_saved,
+            "raw_payload_size": self.raw_payload_size,
+            "compressed_payload_size": self.compressed_payload_size,
+            "raw_payload_ref": self.raw_payload_ref,
+            "raw_payload_root_ref": self.raw_payload_root_ref,
+            "persistence_errors": list(self.persistence_errors),
             "venue_count": len(self.outcomes),
+            "finding_total_occurrences": self.finding_total_occurrences,
+            "finding_aggregates": [group.to_dict() for group in self.finding_aggregates],
             "venues": [outcome.to_dict() for outcome in self.outcomes],
-            "findings": [finding.to_dict() for finding in self.findings],
         }
 
 

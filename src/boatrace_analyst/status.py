@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 from .models import (
-    CalendarStatus, DataStatus, FetchResponse, FetchStatus, JsonPresence,
+    CalendarStatus, FetchResponse, FetchStatus, FindingScope, FindingSeverity, JsonPresence,
     ValidationFinding, ValidationStatus, VenueOutcome,
 )
 from .sources import CalendarEvidenceProvider
@@ -30,6 +30,7 @@ def build_venue_outcomes(
         calendar_status, calendar_source, calendar_evidence = calendar_provider.status_for(
             venue.code, target_date
         )
+        calendar_status = CalendarStatus(calendar_status)
         findings: list[ValidationFinding] = []
         if response.fetch_status is FetchStatus.FAILED:
             findings = []
@@ -53,6 +54,36 @@ def build_venue_outcomes(
         key = str(venue.code)
         presence = JsonPresence.PRESENT if key in stadiums else JsonPresence.ABSENT
         findings.extend(report.venue_findings.get(venue.code, []))
+
+        if presence is JsonPresence.ABSENT:
+            if report.file_status is ValidationStatus.INVALID:
+                validation_status = ValidationStatus.INVALID
+            elif calendar_status is CalendarStatus.SCHEDULED:
+                validation_status = ValidationStatus.INVALID
+                findings.append(ValidationFinding(
+                    FindingScope.RACE, FindingSeverity.ERROR, "scheduled_venue_json_absent",
+                    f"programs.stadiums.{venue.code}",
+                    "Official schedule evidence says this venue is scheduled, but its JSON record is absent",
+                    venue_code=venue.code,
+                ))
+            elif calendar_status is CalendarStatus.UNCONFIRMED or report.file_status is ValidationStatus.UNCONFIRMED:
+                validation_status = ValidationStatus.UNCONFIRMED
+                findings.append(ValidationFinding(
+                    FindingScope.RACE, FindingSeverity.UNCONFIRMED, "venue_presence_unconfirmed",
+                    f"programs.stadiums.{venue.code}",
+                    "The venue has no JSON record and event status has not been confirmed",
+                    venue_code=venue.code,
+                ))
+            else:
+                # An absent venue is expected only when an independent provider confirms no event.
+                validation_status = ValidationStatus.VALID
+            outcomes.append(VenueOutcome(
+                venue.code, venue.name, FetchStatus.SUCCESS, presence, validation_status,
+                CalendarStatus(calendar_status), race_count=None,
+                calendar_source=calendar_source, calendar_evidence=calendar_evidence,
+                findings=findings,
+            ))
+            continue
 
         if report.file_status is ValidationStatus.INVALID:
             validation_status = ValidationStatus.INVALID
