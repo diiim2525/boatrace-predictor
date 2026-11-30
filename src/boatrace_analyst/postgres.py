@@ -9,6 +9,7 @@ from typing import Any
 
 from .config import require_database_write_permission
 from .models import RunResult
+from .venues import VENUE_BY_CODE
 
 
 class PostgresHistoryRepository:
@@ -79,6 +80,9 @@ class PostgresHistoryRepository:
                         ),
                     )
                 for finding in result.finding_aggregates:
+                    venue_code = finding.venue_code
+                    if type(venue_code) is not int or venue_code not in VENUE_BY_CODE:
+                        venue_code = None
                     cursor.execute(
                         """INSERT INTO validation_findings
                         (run_id, scope, severity, code, field_path, message,
@@ -89,7 +93,7 @@ class PostgresHistoryRepository:
                             finding.finding_code,
                             finding.representative_json_paths[0] if finding.representative_json_paths else finding.field_name,
                             json.dumps(finding.to_dict(), ensure_ascii=False, separators=(",", ":")),
-                            finding.venue_code, None,
+                            venue_code, None,
                             finding.expected_type, finding.actual_type,
                         ),
                     )

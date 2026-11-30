@@ -230,6 +230,24 @@ class Phase1Tests(unittest.TestCase):
         self.assertEqual(report.file_status, ValidationStatus.INVALID)
         self.assertEqual(report.findings[0].scope.value, "file")
 
+    def test_unknown_stadium_code_is_invalid_and_survives_finding_aggregation(self) -> None:
+        payload = json.dumps({"programs": {"stadiums": {"25": {"races": {}}}}}).encode("utf-8")
+        report = validate_payload(payload, TARGET)
+        finding = next(item for item in report.findings if item.code == "unknown_stadium_code")
+
+        self.assertEqual(report.validation_status, ValidationStatus.INVALID)
+        self.assertEqual(finding.severity, FindingSeverity.ERROR)
+        self.assertIsNone(finding.venue_code)
+        self.assertEqual(finding.field_path, "programs.stadiums.25")
+        self.assertEqual(finding.actual_type, "25")
+
+        aggregates, total = aggregate_findings(report.findings)
+        aggregate = next(item for item in aggregates if item.finding_code == "unknown_stadium_code")
+        self.assertEqual(total, len(report.findings))
+        self.assertIsNone(aggregate.venue_code)
+        self.assertEqual(aggregate.actual_type, "25")
+        self.assertIn("programs.stadiums.25", aggregate.representative_json_paths)
+
     def test_race_identity_mismatch_is_race_level_error(self) -> None:
         raw = mutate_payload(lambda race: race.update(race_number=2))
         report = validate_payload(raw, TARGET)
@@ -422,7 +440,19 @@ class Phase1Tests(unittest.TestCase):
                 FindingScope.RACE, FindingSeverity.ERROR, "invalid_race_record",
                 "programs.stadiums.3.races.1", "bad race", venue_code=3, race_number=1,
             )
-            result.finding_aggregates, result.finding_total_occurrences = aggregate_findings([race_finding])
+            unknown_venue_finding = ValidationFinding(
+                FindingScope.FILE, FindingSeverity.ERROR, "unknown_stadium_code",
+                "programs.stadiums.25", "Venue key is not in the v1 venue table",
+                venue_code=25, expected_type="1..24 v1 venue code", actual_type="25",
+            )
+            normal_venue_finding = ValidationFinding(
+                FindingScope.FIELD, FindingSeverity.ERROR, "field_type_mismatch",
+                "programs.stadiums.3.races.1.distance", "Wrong distance type",
+                venue_code=3, race_number=1, expected_type="integer", actual_type="string",
+            )
+            result.finding_aggregates, result.finding_total_occurrences = aggregate_findings(
+                [race_finding, unknown_venue_finding, normal_venue_finding]
+            )
             connection = Mock()
             cursor = Mock()
             connection.__enter__ = Mock(return_value=connection)
@@ -446,10 +476,31 @@ class Phase1Tests(unittest.TestCase):
             self.assertEqual(parameters[18], 42)
             self.assertEqual(parameters[19], result.raw_payload_ref)
             self.assertEqual(parameters[20], "artifact:phase1-output")
-            finding_sql, finding_parameters = cursor.execute.call_args_list[1].args
-            self.assertIn("INSERT INTO validation_findings", finding_sql)
-            self.assertEqual(finding_parameters[1], FindingScope.RACE.value)
-            self.assertEqual(json.loads(finding_parameters[5])["scope"], FindingScope.RACE.value)
+            finding_inserts = []
+            for call in cursor.execute.call_args_list[1:]:
+                finding_sql, finding_parameters = call.args
+                self.assertIn("INSERT INTO validation_findings", finding_sql)
+                finding_inserts.append(finding_parameters)
+
+            invalid_parameters = next(
+                params for params in finding_inserts if params[3] == "unknown_stadium_code"
+            )
+            invalid_json = json.loads(invalid_parameters[5])
+            self.assertIsNone(invalid_parameters[6])
+            self.assertEqual(invalid_json["venue_code"], 25)
+            self.assertEqual(invalid_json["actual_type"], "25")
+            self.assertIn("programs.stadiums.25", invalid_json["representative_json_paths"])
+
+            normal_parameters = next(
+                params for params in finding_inserts if params[3] == "field_type_mismatch"
+            )
+            self.assertEqual(normal_parameters[6], 3)
+
+            race_parameters = next(
+                params for params in finding_inserts if params[3] == "invalid_race_record"
+            )
+            self.assertEqual(race_parameters[1], FindingScope.RACE.value)
+            self.assertEqual(json.loads(race_parameters[5])["scope"], FindingScope.RACE.value)
 
     def test_disabled_write_flag_keeps_repository_on_local_ndjson(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

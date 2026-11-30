@@ -146,7 +146,7 @@ def validate_payload(raw: bytes, target_date: date) -> ValidationReport:
         if str(venue_code) != str(stadium_key) or venue_code not in VENUE_BY_CODE:
             file_findings.append(_finding(FindingScope.FILE, FindingSeverity.ERROR, "unknown_stadium_code",
                 f"programs.stadiums.{stadium_key}", "Venue key is not in the v1 venue table",
-                venue_code=venue_code, expected="1..24 v1 venue code", actual=str(stadium_key)))
+                venue_code=None, expected="1..24 v1 venue code", actual=str(stadium_key)))
             continue
 
         local: list[ValidationFinding] = []
