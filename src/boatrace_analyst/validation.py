@@ -295,6 +295,7 @@ def _validate_racer_map(
                 "Entry key must be an integer string", venue_code=venue_code, race_number=race_number,
                 expected="integer string", actual=_json_type(entry_key)))
             continue
+        _check_entry_number_range(entry_key, entry_number, racer_path, findings, venue_code, race_number)
         if not isinstance(racer, dict):
             findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_racer_record", racer_path,
                 "Racer record must be an object", venue_code=venue_code, race_number=race_number,
@@ -316,6 +317,7 @@ def _validate_preview_racers(value: Any, path: str, findings: list[ValidationFin
                 "Entry key must be an integer string", venue_code=venue_code, race_number=race_number,
                 expected="integer string", actual=_json_type(entry_key)))
             continue
+        _check_entry_number_range(entry_key, entry_number, racer_path, findings, venue_code, race_number)
         if not isinstance(racer, dict):
             findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_preview_racer", racer_path,
                 "Preview racer record must be an object", venue_code=venue_code, race_number=race_number,
@@ -333,6 +335,29 @@ def _validate_preview_racers(value: Any, path: str, findings: list[ValidationFin
                     findings.append(_finding(FindingScope.FIELD, FindingSeverity.ERROR, "invalid_part_record", part_path,
                         "Part record must be an object", venue_code=venue_code, race_number=race_number,
                         expected="object", actual=_json_type(part)))
+
+
+def _check_entry_number_range(
+    entry_key: Any,
+    entry_number: int,
+    racer_path: str,
+    findings: list[ValidationFinding],
+    venue_code: int,
+    race_number: int,
+) -> None:
+    if 1 <= entry_number <= 6:
+        return
+    findings.append(_finding(
+        FindingScope.RACE,
+        FindingSeverity.ERROR,
+        "entry_number_out_of_range",
+        racer_path,
+        "Racer frame key must be between 1 and 6",
+        venue_code=venue_code,
+        race_number=race_number,
+        expected="1..6",
+        actual=str(entry_key),
+    ))
 
 
 def _validate_payouts(value: Any, path: str, findings: list[ValidationFinding], venue_code: int, race_number: int) -> None:

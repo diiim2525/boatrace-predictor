@@ -258,6 +258,36 @@ class Phase1Tests(unittest.TestCase):
         report = validate_payload(raw, TARGET)
         self.assertTrue(any(f.code == "field_type_mismatch" and f.field_path.endswith(".distance") for f in report.findings))
 
+    def test_racer_frame_keys_must_be_between_one_and_six_in_all_sections(self) -> None:
+        def set_racers(race: dict) -> None:
+            racers = {str(number): {} for number in (0, 1, 6, 7)}
+            race["racers"] = racers.copy()
+            race["preview"]["racers"] = racers.copy()
+            race["result"]["racers"] = racers.copy()
+
+        raw = mutate_payload(set_racers)
+        original = bytes(raw)
+        report = validate_payload(raw, TARGET)
+        range_findings = [item for item in report.findings if item.code == "entry_number_out_of_range"]
+
+        self.assertEqual(report.validation_status, ValidationStatus.INVALID)
+        self.assertEqual(len(range_findings), 6)
+        self.assertTrue(all(item.severity is FindingSeverity.ERROR for item in range_findings))
+        self.assertEqual({item.actual_type for item in range_findings}, {"0", "7"})
+        self.assertEqual(
+            {item.field_path for item in range_findings},
+            {
+                f"programs.stadiums.3.races.1{section}.racers.{number}"
+                for section in ("", ".preview", ".result")
+                for number in (0, 7)
+            },
+        )
+        self.assertFalse(any(
+            item.code == "entry_number_out_of_range" and item.actual_type in {"1", "6"}
+            for item in report.findings
+        ))
+        self.assertEqual(raw, original)
+
     def test_day_number_null_allowed_only_for_documented_source(self) -> None:
         allowed = mutate_payload(lambda race: race.update(day_number=None, day_number_source="中止"))
         denied = mutate_payload(lambda race: race.update(day_number=None, day_number_source="初日"))
