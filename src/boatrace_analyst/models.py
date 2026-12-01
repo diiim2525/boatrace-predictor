@@ -61,6 +61,7 @@ class FindingScope(TextEnum):
 class FindingSeverity(TextEnum):
     ERROR = "error"
     UNCONFIRMED = "unconfirmed"
+    INFO = "info"
 
 
 @dataclass(frozen=True)
@@ -174,7 +175,7 @@ class RunResult:
     preview_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
     result_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
     persistence_status: str = "not_saved"
-    validator_version: str = "phase1-validator-3"
+    validator_version: str = "phase1-validator-4"
     schema_version: str = "boatraceopenapi-v1"
     aggregation_version: str = "phase1-finding-groups-2"
     raw_payload_saved: bool = False

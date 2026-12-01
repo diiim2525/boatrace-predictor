@@ -53,6 +53,30 @@ def mutate_payload(mutator) -> bytes:
     return json.dumps(document, separators=(",", ":")).encode("utf-8")
 
 
+def result_racer(
+    place_number: int | None,
+    course_number: int | None = 3,
+    start_timing: float | None = 0.12,
+    start_timing_source: str = "0.12",
+) -> dict[str, object]:
+    place_sources = {14: "F", 15: "L", 16: "欠"}
+    return {
+        "entry_number": 3,
+        "course_number": course_number,
+        "start_timing": start_timing,
+        "start_timing_source": start_timing_source,
+        "place_number": place_number,
+        "place_number_source": place_sources.get(place_number, "unknown"),
+        "number": 12345,
+        "number_source": "12345",
+        "name": "test racer",
+    }
+
+
+def with_result_racers(racers: dict[str, object]) -> bytes:
+    return mutate_payload(lambda race: race["result"].update(racers=racers))
+
+
 class FakeResponse:
     def __init__(self, body: bytes, status: int = 200) -> None:
         self._body = body
@@ -288,6 +312,187 @@ class Phase1Tests(unittest.TestCase):
         ))
         self.assertEqual(raw, original)
 
+    def test_place_number_14_identifies_flying_non_starter_as_info(self) -> None:
+        report = validate_payload(with_result_racers({"3": result_racer(14, None, None, "F")}), TARGET)
+        finding = next(item for item in report.findings if item.code == "non_starter_identified")
+        self.assertEqual(finding.scope, FindingScope.RACE)
+        self.assertEqual(finding.severity, FindingSeverity.INFO)
+        self.assertEqual(finding.field_path, "programs.stadiums.3.races.1.result.racers.3.place_number")
+        self.assertEqual(finding.actual_type, "14")
+        self.assertIn("フライング欠場", finding.message)
+        baseline = validate_payload(valid_payload(), TARGET)
+        self.assertEqual(report.validation_status, baseline.validation_status)
+        self.assertEqual(report.prediction_status, baseline.prediction_status)
+
+    def test_place_number_15_identifies_late_non_starter_as_info(self) -> None:
+        report = validate_payload(with_result_racers({"3": result_racer(15, None, None, "L")}), TARGET)
+        finding = next(item for item in report.findings if item.code == "non_starter_identified")
+        self.assertEqual(finding.actual_type, "15")
+        self.assertIn("出遅れ欠場", finding.message)
+        self.assertEqual(finding.severity, FindingSeverity.INFO)
+
+    def test_place_number_16_identifies_non_starter_as_info(self) -> None:
+        report = validate_payload(with_result_racers({"3": result_racer(16, None, None, "欠")}), TARGET)
+        finding = next(item for item in report.findings if item.code == "non_starter_identified")
+        self.assertEqual(finding.actual_type, "16")
+        self.assertEqual(finding.message, "欠場")
+        self.assertEqual(finding.severity, FindingSeverity.INFO)
+
+    def test_non_starter_codes_allow_result_course_and_start_nulls(self) -> None:
+        for code, source in ((14, "F"), (15, "L"), (16, "欠")):
+            with self.subTest(place_number=code):
+                report = validate_payload(with_result_racers({
+                    "3": result_racer(code, None, None, source),
+                }), TARGET)
+                self.assertFalse(any(
+                    item.code == "null_semantics_unconfirmed"
+                    and item.field_path.endswith((".course_number", ".start_timing"))
+                    for item in report.findings
+                ))
+
+    def test_result_start_timing_null_keeps_existing_late_source_rule(self) -> None:
+        report = validate_payload(with_result_racers({"3": result_racer(1, 3, None, "L")}), TARGET)
+        self.assertFalse(any(item.code == "null_semantics_unconfirmed"
+                             and item.field_path.endswith("result.racers.3.start_timing")
+                             for item in report.findings))
+
+    def test_info_findings_do_not_change_validation_or_prediction_status(self) -> None:
+        baseline = validate_payload(valid_payload(), TARGET)
+        with_info = validate_payload(mutate_payload(lambda race: (
+            race["result"].update(racers={"3": result_racer(14, None, None, "F")}),
+            race["result"].update(refunds=[3]),
+        )), TARGET)
+        self.assertTrue(any(item.severity is FindingSeverity.INFO for item in with_info.findings))
+        self.assertEqual(with_info.validation_status, baseline.validation_status)
+        self.assertEqual(with_info.prediction_status, baseline.prediction_status)
+
+    def test_refund_info_does_not_change_statuses_or_existing_findings(self) -> None:
+        template = json.loads(valid_payload())
+        race = template["programs"]["stadiums"]["3"]["races"]["1"]
+        race["distance"] = "invalid distance"  # Existing ERROR.
+        race["day_number"] = None  # Existing UNCONFIRMED.
+        race["preview"]["wind_speed"] = None  # Preview UNCONFIRMED.
+        race["result"]["technique_number"] = None  # Result UNCONFIRMED.
+        same_input = json.dumps(template, separators=(",", ":")).encode("utf-8")
+
+        without_refund_info = json.loads(same_input)
+        with_refund_info = json.loads(same_input)
+        without_refund_info["programs"]["stadiums"]["3"]["races"]["1"]["result"]["refunds"] = []
+        with_refund_info["programs"]["stadiums"]["3"]["races"]["1"]["result"]["refunds"] = [3]
+        baseline = validate_payload(json.dumps(without_refund_info).encode("utf-8"), TARGET)
+        added_info = validate_payload(json.dumps(with_refund_info).encode("utf-8"), TARGET)
+
+        refund_findings = [item for item in added_info.findings if item.code == "refund_identified"]
+        self.assertEqual(len(refund_findings), 1)
+        self.assertEqual(refund_findings[0].severity, FindingSeverity.INFO)
+        self.assertEqual(refund_findings[0].actual_type, "3")
+        self.assertFalse(any(item.code == "refund_identified" for item in baseline.findings))
+
+        for status_name in ("validation_status", "prediction_status", "preview_status", "result_status"):
+            with self.subTest(status=status_name):
+                self.assertEqual(getattr(added_info, status_name), getattr(baseline, status_name))
+
+        def non_info_findings(report):
+            return [
+                (item.scope, item.severity, item.code, item.field_path,
+                 item.expected_type, item.actual_type)
+                for item in report.findings if item.severity is not FindingSeverity.INFO
+            ]
+
+        self.assertEqual(non_info_findings(added_info), non_info_findings(baseline))
+        self.assertTrue(any(item.severity is FindingSeverity.ERROR for item in baseline.findings))
+        self.assertTrue(any(item.severity is FindingSeverity.UNCONFIRMED for item in baseline.findings))
+
+    def test_non_starter_with_course_or_start_value_is_error(self) -> None:
+        for field_name in ("course_number", "start_timing"):
+            with self.subTest(field=field_name):
+                racer = result_racer(14, None, None, "F")
+                racer[field_name] = 3 if field_name == "course_number" else 0.01
+                report = validate_payload(with_result_racers({"3": racer}), TARGET)
+                finding = next(item for item in report.findings
+                               if item.code == "non_starter_field_has_value" and item.field_path.endswith(field_name))
+                self.assertEqual(finding.severity, FindingSeverity.ERROR)
+                self.assertEqual(report.validation_status, ValidationStatus.INVALID)
+
+    def test_regular_place_course_null_remains_unconfirmed(self) -> None:
+        report = validate_payload(with_result_racers({"3": result_racer(1, None, 0.12)}), TARGET)
+        finding = next(item for item in report.findings
+                       if item.code == "null_semantics_unconfirmed"
+                       and item.field_path.endswith("result.racers.3.course_number"))
+        self.assertEqual(finding.severity, FindingSeverity.UNCONFIRMED)
+        self.assertFalse(any(item.code == "non_starter_identified" for item in report.findings))
+
+    def test_null_place_number_is_unconfirmed_and_does_not_infer_non_starter(self) -> None:
+        report = validate_payload(with_result_racers({"3": result_racer(None, 3, 0.12)}), TARGET)
+        finding = next(item for item in report.findings
+                       if item.code == "null_semantics_unconfirmed"
+                       and item.field_path.endswith("result.racers.3.place_number"))
+        self.assertEqual(finding.severity, FindingSeverity.UNCONFIRMED)
+        self.assertFalse(any(item.code == "non_starter_identified" for item in report.findings))
+
+    def test_result_non_starter_does_not_waive_preview_null_or_change_prediction_status(self) -> None:
+        def with_preview_null(race: dict) -> None:
+            race["preview"]["racers"] = {"3": {
+                "entry_number": 3, "course_number": 3, "start_timing": None,
+                "start_timing_source": "unknown", "weight": 70.0, "weight_source": "70",
+                "weight_adjustment": 0.0, "weight_adjustment_source": "0",
+                "exhibition_time": 6.8, "exhibition_time_source": "6.8",
+                "tilt_adjustment": 0.0, "tilt_adjustment_source": "0",
+                "propeller": None, "parts": [],
+            }}
+
+        non_starter = validate_payload(mutate_payload(lambda race: (
+            race["result"].update(racers={"3": result_racer(14, None, None, "F")}),
+            with_preview_null(race),
+        )), TARGET)
+        ordinary_result = validate_payload(mutate_payload(lambda race: (
+            race["result"].update(racers={"3": result_racer(1, 3, 0.12)}),
+            with_preview_null(race),
+        )), TARGET)
+        self.assertTrue(any(item.code == "null_semantics_unconfirmed"
+                            and item.field_path.endswith("preview.racers.3.start_timing")
+                            for item in non_starter.findings))
+        self.assertEqual(non_starter.preview_status, ValidationStatus.UNCONFIRMED)
+        self.assertEqual(non_starter.prediction_status, ordinary_result.prediction_status)
+
+    def test_other_nonplacing_codes_are_not_inferred_as_non_starters(self) -> None:
+        for code in (*range(7, 14), 99):
+            with self.subTest(place_number=code):
+                report = validate_payload(with_result_racers({
+                    "3": result_racer(code, None, 0.12),
+                }), TARGET)
+                self.assertFalse(any(item.code == "non_starter_identified" for item in report.findings))
+                self.assertTrue(any(item.code == "null_semantics_unconfirmed"
+                                    and item.field_path.endswith("result.racers.3.course_number")
+                                    for item in report.findings))
+
+    def test_refund_frames_one_through_six_are_identified_as_info(self) -> None:
+        report = validate_payload(mutate_payload(lambda race: race["result"].update(refunds=[1, 2, 3, 4, 5, 6])), TARGET)
+        findings = [item for item in report.findings if item.code == "refund_identified"]
+        self.assertEqual(len(findings), 6)
+        self.assertTrue(all(item.scope is FindingScope.RACE and item.severity is FindingSeverity.INFO
+                            for item in findings))
+        self.assertEqual({item.actual_type for item in findings}, {"1", "2", "3", "4", "5", "6"})
+        self.assertEqual({item.field_path.rsplit(".", 1)[-1] for item in findings}, {"0", "1", "2", "3", "4", "5"})
+
+    def test_invalid_refund_frame_values_are_errors(self) -> None:
+        report = validate_payload(mutate_payload(lambda race: race["result"].update(refunds=[0, 7, True, "3", {}])), TARGET)
+        findings = [item for item in report.findings
+                    if item.code in {"refund_entry_out_of_range", "array_item_type_mismatch"}]
+        self.assertEqual(len(findings), 5)
+        self.assertTrue(all(item.severity is FindingSeverity.ERROR for item in findings))
+        self.assertEqual({item.field_path.rsplit(".", 1)[-1] for item in findings}, {"0", "1", "2", "3", "4"})
+        self.assertFalse(any(item.code == "refund_identified" for item in report.findings))
+        non_array = validate_payload(mutate_payload(lambda race: race["result"].update(refunds="3")), TARGET)
+        self.assertTrue(any(item.code == "field_type_mismatch"
+                            and item.field_path.endswith("result.refunds")
+                            for item in non_array.findings))
+
+    def test_empty_refunds_are_not_an_anomaly(self) -> None:
+        report = validate_payload(mutate_payload(lambda race: race["result"].update(refunds=[])), TARGET)
+        self.assertFalse(any(item.code.startswith("refund_") for item in report.findings))
+        self.assertEqual(report.validation_status, validate_payload(valid_payload(), TARGET).validation_status)
+
     def test_day_number_null_allowed_only_for_documented_source(self) -> None:
         allowed = mutate_payload(lambda race: race.update(day_number=None, day_number_source="中止"))
         denied = mutate_payload(lambda race: race.update(day_number=None, day_number_source="初日"))
@@ -480,8 +685,13 @@ class Phase1Tests(unittest.TestCase):
                 "programs.stadiums.3.races.1.distance", "Wrong distance type",
                 venue_code=3, race_number=1, expected_type="integer", actual_type="string",
             )
+            refund_info_finding = ValidationFinding(
+                FindingScope.RACE, FindingSeverity.INFO, "refund_identified",
+                "programs.stadiums.3.races.1.result.refunds.0", "返還艇を識別",
+                venue_code=3, race_number=1, expected_type="frame number 1..6", actual_type="3",
+            )
             result.finding_aggregates, result.finding_total_occurrences = aggregate_findings(
-                [race_finding, unknown_venue_finding, normal_venue_finding]
+                [race_finding, unknown_venue_finding, normal_venue_finding, refund_info_finding]
             )
             connection = Mock()
             cursor = Mock()
@@ -531,6 +741,10 @@ class Phase1Tests(unittest.TestCase):
             )
             self.assertEqual(race_parameters[1], FindingScope.RACE.value)
             self.assertEqual(json.loads(race_parameters[5])["scope"], FindingScope.RACE.value)
+
+            info_parameters = next(params for params in finding_inserts if params[3] == "refund_identified")
+            self.assertEqual(info_parameters[2], FindingSeverity.INFO.value)
+            self.assertEqual(json.loads(info_parameters[5])["severity"], FindingSeverity.INFO.value)
 
     def test_disabled_write_flag_keeps_repository_on_local_ndjson(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -854,6 +1068,7 @@ class Phase1Tests(unittest.TestCase):
             run = self.sample_run_result().to_dict()
             run["verification_status"] = "unconfirmed"
             run["finding_total_occurrences"] = 4
+            run["finding_aggregates"] = [{"severity": "info", "occurrence_count": 2}]
             run["venues"] = [{"data_status": "success", "validation_status": "unconfirmed",
                               "calendar_status": "unconfirmed"}]
             with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(path)}, clear=False):
@@ -862,6 +1077,7 @@ class Phase1Tests(unittest.TestCase):
             self.assertIn("未確定・検証未完了", text)
             self.assertIn("success", text)
             self.assertIn("Finding総数: 4", text)
+            self.assertIn("info=2", text)
 
     def test_workflow_is_manual_only_keeps_artifact_on_nonzero_and_retains_30_days(self) -> None:
         workflow = (REPOSITORY_ROOT / ".github" / "workflows" / "phase1-ingestion.yml").read_text(encoding="utf-8")
@@ -905,7 +1121,13 @@ class Phase1Tests(unittest.TestCase):
         self.assertIn("DEFAULT 'not_recorded'", schema)
         self.assertIn("'unknown'", schema)
         self.assertIn("VALIDATE CONSTRAINT ingestion_runs_prediction_state_v2", schema)
+        self.assertIn("DROP CONSTRAINT IF EXISTS validation_findings_severity_check", schema)
+        self.assertIn("CHECK (severity IN ('error', 'unconfirmed', 'info')) NOT VALID", schema)
+        self.assertIn("VALIDATE CONSTRAINT validation_findings_severity_check", schema)
+        self.assertIn("BEFORE UPDATE OR DELETE ON validation_findings", schema)
         self.assertNotRegex(schema, r"UPDATE\s+ingestion_runs\s+SET")
+        self.assertNotRegex(schema, r"UPDATE\s+validation_findings\s+SET")
+        self.assertNotRegex(schema, r"DELETE\s+FROM\s+validation_findings")
         self.assertGreaterEqual(schema.count("DROP TRIGGER IF EXISTS"), 3)
 
 

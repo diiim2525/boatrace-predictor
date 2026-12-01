@@ -19,7 +19,7 @@ from .models import (
 from .venues import VENUE_BY_CODE
 
 
-VALIDATOR_VERSION = "phase1-validator-3"
+VALIDATOR_VERSION = "phase1-validator-4"
 SCHEMA_VERSION = "boatraceopenapi-v1"
 AGGREGATION_VERSION = "phase1-finding-groups-2"
 
@@ -79,6 +79,11 @@ RESULT_RACER_SCHEMA = {
     "place_number_source": "string", "number": "integer", "number_source": "string", "name": "string",
 }
 PAYOUT_SCHEMA = {"combination": "string", "amount": "integer", "label": "string"}
+NON_STARTER_REASONS = {
+    14: "フライング欠場",
+    15: "出遅れ欠場",
+    16: "欠場",
+}
 
 @dataclass
 class ValidationReport:
@@ -210,7 +215,7 @@ def validate_payload(raw: bytes, target_date: date) -> ValidationReport:
                 _validate_racer_map(result.get("racers"), RESULT_RACER_SCHEMA, f"{result_path}.racers", local,
                                     venue_code, race_number, "result_racer")
                 _validate_payouts(result.get("payouts"), f"{result_path}.payouts", local, venue_code, race_number)
-                _validate_integer_array(result.get("refunds"), f"{result_path}.refunds", local, venue_code, race_number)
+                _validate_refunds(result.get("refunds"), f"{result_path}.refunds", local, venue_code, race_number)
 
     if not date_observed:
         file_findings.append(_finding(FindingScope.FILE, FindingSeverity.UNCONFIRMED,
@@ -264,7 +269,14 @@ def _null_is_documented(
         return isinstance(source, str) and source in {"中止", "順延"}
     if field_name == "start_timing" and parent_kind in {"preview_racer", "result_racer"}:
         source = record.get("start_timing_source")
-        return isinstance(source, str) and source == "L"
+        if isinstance(source, str) and source == "L":
+            return True
+        if parent_kind == "result_racer":
+            place_number = record.get("place_number")
+            return type(place_number) is int and place_number in NON_STARTER_REASONS
+    if field_name == "course_number" and parent_kind == "result_racer":
+        place_number = record.get("place_number")
+        return type(place_number) is int and place_number in NON_STARTER_REASONS
     if field_name == "propeller" and parent_kind == "preview_racer":
         return True  # v1: null means no new propeller was installed.
     if field_name == "quantity" and parent_kind == "part":
@@ -302,6 +314,8 @@ def _validate_racer_map(
                 expected="object", actual=_json_type(racer)))
             continue
         _validate_fields(racer, schema, racer_path, findings, venue_code, race_number, parent_kind)
+        if parent_kind == "result_racer":
+            _identify_result_non_starter(racer, racer_path, findings, venue_code, race_number)
         _check_identity(racer, "entry_number", entry_number, racer_path, findings, venue_code, race_number)
 
 
@@ -380,14 +394,69 @@ def _validate_payouts(value: Any, path: str, findings: list[ValidationFinding], 
                     expected="object", actual=_json_type(payout)))
 
 
-def _validate_integer_array(value: Any, path: str, findings: list[ValidationFinding], venue_code: int, race_number: int) -> None:
+def _identify_result_non_starter(
+    racer: dict[str, Any],
+    racer_path: str,
+    findings: list[ValidationFinding],
+    venue_code: int,
+    race_number: int,
+) -> None:
+    place_number = racer.get("place_number")
+    if type(place_number) is not int or place_number not in NON_STARTER_REASONS:
+        return
+    reason = NON_STARTER_REASONS[place_number]
+    findings.append(_finding(
+        FindingScope.RACE,
+        FindingSeverity.INFO,
+        "non_starter_identified",
+        f"{racer_path}.place_number",
+        reason,
+        venue_code=venue_code,
+        race_number=race_number,
+        expected="non-starter code 14, 15, or 16",
+        actual=str(place_number),
+    ))
+    for field_name in ("course_number", "start_timing"):
+        if field_name in racer and racer[field_name] is not None:
+            findings.append(_finding(
+                FindingScope.FIELD,
+                FindingSeverity.ERROR,
+                "non_starter_field_has_value",
+                f"{racer_path}.{field_name}",
+                f"{field_name} must be null for {reason}",
+                venue_code=venue_code,
+                race_number=race_number,
+                expected="null",
+                actual=_json_type(racer[field_name]),
+            ))
+
+
+def _validate_refunds(value: Any, path: str, findings: list[ValidationFinding], venue_code: int, race_number: int) -> None:
     if not isinstance(value, list):
         return
     for index, item in enumerate(value):
+        item_path = f"{path}.{index}"
         if not _matches_type(item, "integer"):
-            findings.append(_finding(FindingScope.FIELD, FindingSeverity.ERROR, "array_item_type_mismatch", f"{path}.{index}",
+            findings.append(_finding(FindingScope.FIELD, FindingSeverity.ERROR, "array_item_type_mismatch", item_path,
                 "Array item does not match integer type", venue_code=venue_code, race_number=race_number,
                 expected="integer", actual=_json_type(item)))
+            continue
+        if not 1 <= item <= 6:
+            findings.append(_finding(FindingScope.FIELD, FindingSeverity.ERROR, "refund_entry_out_of_range", item_path,
+                "Refund frame number must be between 1 and 6", venue_code=venue_code, race_number=race_number,
+                expected="1..6", actual=str(item)))
+            continue
+        findings.append(_finding(
+            FindingScope.RACE,
+            FindingSeverity.INFO,
+            "refund_identified",
+            item_path,
+            "返還艇を識別",
+            venue_code=venue_code,
+            race_number=race_number,
+            expected="frame number 1..6",
+            actual=str(item),
+        ))
 
 
 def aggregate_findings(findings: list[ValidationFinding]) -> tuple[list[FindingAggregate], int]:

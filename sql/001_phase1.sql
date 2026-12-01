@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS validation_findings (
     finding_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     run_id UUID NOT NULL REFERENCES ingestion_runs(run_id),
     scope TEXT NOT NULL CHECK (scope IN ('file', 'race', 'field')),
-    severity TEXT NOT NULL CHECK (severity IN ('error', 'unconfirmed')),
+    severity TEXT NOT NULL,
     code TEXT NOT NULL,
     field_path TEXT NOT NULL,
     message TEXT NOT NULL,
@@ -120,8 +120,17 @@ CREATE TABLE IF NOT EXISTS validation_findings (
     race_number SMALLINT,
     expected_type TEXT,
     actual_type TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT validation_findings_severity_check
+        CHECK (severity IN ('error', 'unconfirmed', 'info'))
 );
+
+-- Replace the legacy severity check without changing append-only finding rows.
+ALTER TABLE validation_findings DROP CONSTRAINT IF EXISTS validation_findings_severity_check;
+ALTER TABLE validation_findings
+    ADD CONSTRAINT validation_findings_severity_check
+    CHECK (severity IN ('error', 'unconfirmed', 'info')) NOT VALID;
+ALTER TABLE validation_findings VALIDATE CONSTRAINT validation_findings_severity_check;
 
 CREATE OR REPLACE FUNCTION reject_phase1_history_mutation()
 RETURNS trigger

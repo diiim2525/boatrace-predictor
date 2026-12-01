@@ -110,7 +110,7 @@ def _write_github_summary(run: dict[str, object]) -> None:
         f"- 直前情報: `{run.get('preview_validation_status', 'unknown')}` / 結果情報: `{run.get('result_validation_status', 'unknown')}`",
         f"- 保存状態: `{run.get('persistence_status', 'unknown')}`",
         f"- Finding総数: {run.get('finding_total_occurrences', 0)}",
-        f"- Finding件数（severity別）: error={groups_by_severity['error']}, unconfirmed={groups_by_severity['unconfirmed']}",
+        f"- Finding件数（severity別）: error={groups_by_severity['error']}, unconfirmed={groups_by_severity['unconfirmed']}, info={groups_by_severity['info']}",
         f"- 24場の取得状態: {json.dumps(dict(sorted(data_counts.items())), ensure_ascii=False)}",
         f"- 24場の検証状態: {json.dumps(dict(sorted(validation_counts.items())), ensure_ascii=False)}",
         f"- 24場の開催状態: {json.dumps(dict(sorted(calendar_counts.items())), ensure_ascii=False)}",
