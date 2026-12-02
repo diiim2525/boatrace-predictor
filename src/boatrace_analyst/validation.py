@@ -19,7 +19,7 @@ from .models import (
 from .venues import VENUE_BY_CODE
 
 
-VALIDATOR_VERSION = "phase1-validator-4"
+VALIDATOR_VERSION = "phase1-validator-5"
 SCHEMA_VERSION = "boatraceopenapi-v1"
 AGGREGATION_VERSION = "phase1-finding-groups-2"
 
@@ -268,15 +268,20 @@ def _null_is_documented(
         source = record.get("day_number_source")
         return isinstance(source, str) and source in {"中止", "順延"}
     if field_name == "start_timing" and parent_kind in {"preview_racer", "result_racer"}:
-        source = record.get("start_timing_source")
-        if isinstance(source, str) and source == "L":
-            return True
         if parent_kind == "result_racer":
             place_number = record.get("place_number")
-            return type(place_number) is int and place_number in NON_STARTER_REASONS
+            # F starts carry a negative timing when present; a null value is
+            # insufficient evidence and must remain unconfirmed.
+            if type(place_number) is int and place_number == 14:
+                return False
+            # Late starts and non-starts have no numeric start timing.
+            if type(place_number) is int and place_number in {15, 16}:
+                return True
+        source = record.get("start_timing_source")
+        return isinstance(source, str) and source == "L"
     if field_name == "course_number" and parent_kind == "result_racer":
         place_number = record.get("place_number")
-        return type(place_number) is int and place_number in NON_STARTER_REASONS
+        return type(place_number) is int and place_number == 16
     if field_name == "propeller" and parent_kind == "preview_racer":
         return True  # v1: null means no new propeller was installed.
     if field_name == "quantity" and parent_kind == "part":
@@ -416,7 +421,28 @@ def _identify_result_non_starter(
         expected="non-starter code 14, 15, or 16",
         actual=str(place_number),
     ))
-    for field_name in ("course_number", "start_timing"):
+    fields_requiring_null: tuple[str, ...]
+    if place_number == 14:
+        fields_requiring_null = ()
+        start_timing = racer.get("start_timing")
+        if _matches_type(start_timing, "number") and start_timing >= 0:
+            findings.append(_finding(
+                FindingScope.FIELD,
+                FindingSeverity.ERROR,
+                "flying_start_timing_not_negative",
+                f"{racer_path}.start_timing",
+                "A flying start must have a negative start_timing",
+                venue_code=venue_code,
+                race_number=race_number,
+                expected="negative number",
+                actual=str(start_timing),
+            ))
+    elif place_number == 15:
+        fields_requiring_null = ("start_timing",)
+    else:  # place_number == 16
+        fields_requiring_null = ("course_number", "start_timing")
+
+    for field_name in fields_requiring_null:
         if field_name in racer and racer[field_name] is not None:
             findings.append(_finding(
                 FindingScope.FIELD,

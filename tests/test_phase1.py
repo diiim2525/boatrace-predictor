@@ -338,17 +338,73 @@ class Phase1Tests(unittest.TestCase):
         self.assertEqual(finding.message, "欠場")
         self.assertEqual(finding.severity, FindingSeverity.INFO)
 
-    def test_non_starter_codes_allow_result_course_and_start_nulls(self) -> None:
-        for code, source in ((14, "F"), (15, "L"), (16, "欠")):
+    def test_non_starter_null_rules_are_distinct_by_place_number(self) -> None:
+        cases = (
+            (14, "F", {"course_number", "start_timing"}),
+            (15, "L", {"course_number"}),
+            (16, "欠", set()),
+        )
+        for code, source, expected_unconfirmed in cases:
             with self.subTest(place_number=code):
                 report = validate_payload(with_result_racers({
                     "3": result_racer(code, None, None, source),
                 }), TARGET)
-                self.assertFalse(any(
-                    item.code == "null_semantics_unconfirmed"
-                    and item.field_path.endswith((".course_number", ".start_timing"))
+                unconfirmed_fields = {
+                    item.field_path.rsplit(".", 1)[-1]
                     for item in report.findings
-                ))
+                    if item.code == "null_semantics_unconfirmed"
+                    and item.field_path.endswith((".course_number", ".start_timing"))
+                }
+                self.assertEqual(unconfirmed_fields, expected_unconfirmed)
+
+    def test_flying_result_allows_course_and_negative_start_timing(self) -> None:
+        report = validate_payload(with_result_racers({
+            "3": result_racer(14, 5, -0.02, "F.02"),
+        }), TARGET)
+        self.assertFalse(any(item.code in {"non_starter_field_has_value", "flying_start_timing_not_negative"}
+                             for item in report.findings))
+        self.assertFalse(any(item.code == "field_type_mismatch"
+                             and item.field_path.endswith((".course_number", ".start_timing"))
+                             for item in report.findings))
+        self.assertFalse(any(item.severity is FindingSeverity.ERROR for item in report.findings))
+
+    def test_flying_result_null_start_timing_is_unconfirmed(self) -> None:
+        report = validate_payload(with_result_racers({
+            "3": result_racer(14, 5, None, "F"),
+        }), TARGET)
+        self.assertTrue(any(item.code == "null_semantics_unconfirmed"
+                            and item.field_path.endswith("result.racers.3.start_timing")
+                            for item in report.findings))
+
+    def test_flying_result_zero_or_positive_start_timing_is_error(self) -> None:
+        for timing in (0, 0.02):
+            with self.subTest(start_timing=timing):
+                report = validate_payload(with_result_racers({
+                    "3": result_racer(14, 5, timing, "F"),
+                }), TARGET)
+                self.assertTrue(any(item.code == "flying_start_timing_not_negative"
+                                    and item.field_path.endswith("result.racers.3.start_timing")
+                                    and item.severity is FindingSeverity.ERROR
+                                    for item in report.findings))
+
+    def test_late_result_allows_course_value_and_null_start_timing(self) -> None:
+        report = validate_payload(with_result_racers({
+            "3": result_racer(15, 5, None, "L"),
+        }), TARGET)
+        self.assertFalse(any(item.code in {"non_starter_field_has_value", "field_type_mismatch"}
+                             and item.field_path.endswith((".course_number", ".start_timing"))
+                             for item in report.findings))
+        self.assertFalse(any(item.code == "null_semantics_unconfirmed"
+                             and item.field_path.endswith("result.racers.3.start_timing")
+                             for item in report.findings))
+
+    def test_absent_result_allows_both_course_and_start_nulls(self) -> None:
+        report = validate_payload(with_result_racers({
+            "3": result_racer(16, None, None, "欠"),
+        }), TARGET)
+        self.assertFalse(any(item.code in {"non_starter_field_has_value", "null_semantics_unconfirmed"}
+                             and item.field_path.endswith((".course_number", ".start_timing"))
+                             for item in report.findings))
 
     def test_result_start_timing_null_keeps_existing_late_source_rule(self) -> None:
         report = validate_payload(with_result_racers({"3": result_racer(1, 3, None, "L")}), TARGET)
@@ -403,16 +459,25 @@ class Phase1Tests(unittest.TestCase):
         self.assertTrue(any(item.severity is FindingSeverity.ERROR for item in baseline.findings))
         self.assertTrue(any(item.severity is FindingSeverity.UNCONFIRMED for item in baseline.findings))
 
-    def test_non_starter_with_course_or_start_value_is_error(self) -> None:
+    def test_absent_result_with_either_course_or_start_value_is_error(self) -> None:
         for field_name in ("course_number", "start_timing"):
             with self.subTest(field=field_name):
-                racer = result_racer(14, None, None, "F")
+                racer = result_racer(16, None, None, "欠")
                 racer[field_name] = 3 if field_name == "course_number" else 0.01
                 report = validate_payload(with_result_racers({"3": racer}), TARGET)
                 finding = next(item for item in report.findings
                                if item.code == "non_starter_field_has_value" and item.field_path.endswith(field_name))
                 self.assertEqual(finding.severity, FindingSeverity.ERROR)
                 self.assertEqual(report.validation_status, ValidationStatus.INVALID)
+
+    def test_late_result_with_start_timing_value_is_error(self) -> None:
+        report = validate_payload(with_result_racers({
+            "3": result_racer(15, 5, 0.01, "L"),
+        }), TARGET)
+        self.assertTrue(any(item.code == "non_starter_field_has_value"
+                            and item.field_path.endswith("result.racers.3.start_timing")
+                            and item.severity is FindingSeverity.ERROR
+                            for item in report.findings))
 
     def test_regular_place_course_null_remains_unconfirmed(self) -> None:
         report = validate_payload(with_result_racers({"3": result_racer(1, None, 0.12)}), TARGET)

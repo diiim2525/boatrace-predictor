@@ -175,7 +175,7 @@ class RunResult:
     preview_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
     result_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
     persistence_status: str = "not_saved"
-    validator_version: str = "phase1-validator-4"
+    validator_version: str = "phase1-validator-5"
     schema_version: str = "boatraceopenapi-v1"
     aggregation_version: str = "phase1-finding-groups-2"
     raw_payload_saved: bool = False
