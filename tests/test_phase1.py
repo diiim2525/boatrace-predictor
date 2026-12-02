@@ -27,7 +27,10 @@ from boatrace_analyst.repository import (
 )
 from boatrace_analyst.service import run_ingestion
 from boatrace_analyst.sources import DateJsonSource, dated_url
-from boatrace_analyst.validation import ValidationReport, aggregate_findings, validate_payload
+from boatrace_analyst.validation import (
+    ENTRY_SCHEMA, PREVIEW_RACER_SCHEMA, RESULT_RACER_SCHEMA,
+    VALIDATOR_VERSION, ValidationReport, aggregate_findings, validate_payload,
+)
 from boatrace_analyst.venues import VENUES
 
 
@@ -71,6 +74,24 @@ def result_racer(
         "number_source": "12345",
         "name": "test racer",
     }
+
+
+def schema_racer(schema: dict[str, str], entry_number: int) -> dict[str, object]:
+    record: dict[str, object] = {}
+    for field_name, expected_type in schema.items():
+        if field_name == "entry_number":
+            record[field_name] = entry_number
+        elif field_name == "place_number":
+            record[field_name] = 1
+        elif expected_type == "string":
+            record[field_name] = "test"
+        elif expected_type == "array":
+            record[field_name] = []
+        elif expected_type == "number":
+            record[field_name] = 1.0
+        elif expected_type == "integer":
+            record[field_name] = 1
+    return record
 
 
 def with_result_racers(racers: dict[str, object]) -> bytes:
@@ -281,6 +302,127 @@ class Phase1Tests(unittest.TestCase):
         raw = mutate_payload(lambda race: race.update(distance="1800"))
         report = validate_payload(raw, TARGET)
         self.assertTrue(any(f.code == "field_type_mismatch" and f.field_path.endswith(".distance") for f in report.findings))
+
+    def test_empty_racer_maps_are_independently_unconfirmed_not_errors(self) -> None:
+        report = validate_payload(valid_payload(), TARGET)
+        expected_paths = {
+            "programs.stadiums.3.races.1.racers",
+            "programs.stadiums.3.races.1.preview.racers",
+            "programs.stadiums.3.races.1.result.racers",
+        }
+        empty_findings = [item for item in report.findings if item.code == "empty_racers_map"]
+        self.assertEqual({item.field_path for item in empty_findings}, expected_paths)
+        self.assertTrue(all(item.severity is FindingSeverity.UNCONFIRMED for item in empty_findings))
+        self.assertFalse(any(item.severity is FindingSeverity.ERROR and item.field_path in expected_paths
+                             for item in report.findings))
+        self.assertEqual(report.prediction_status, ValidationStatus.UNCONFIRMED)
+        self.assertEqual(report.preview_status, ValidationStatus.UNCONFIRMED)
+        self.assertEqual(report.result_status, ValidationStatus.UNCONFIRMED)
+
+    def test_empty_result_racers_do_not_change_prediction_status(self) -> None:
+        document = json.loads(valid_payload())
+        race = document["programs"]["stadiums"]["3"]["races"]["1"]
+        race["racers"] = {"1": schema_racer(ENTRY_SCHEMA, 1)}
+        race["preview"]["racers"] = {"1": schema_racer(PREVIEW_RACER_SCHEMA, 1)}
+        empty_result = json.loads(json.dumps(document))
+        populated_result = json.loads(json.dumps(document))
+        empty_result["programs"]["stadiums"]["3"]["races"]["1"]["result"]["racers"] = {}
+        populated_result["programs"]["stadiums"]["3"]["races"]["1"]["result"]["racers"] = {
+            "1": schema_racer(RESULT_RACER_SCHEMA, 1),
+        }
+
+        empty_report = validate_payload(json.dumps(empty_result).encode("utf-8"), TARGET)
+        populated_report = validate_payload(json.dumps(populated_result).encode("utf-8"), TARGET)
+        self.assertEqual(empty_report.prediction_status, populated_report.prediction_status)
+        self.assertTrue(any(item.code == "empty_racers_map"
+                            and item.field_path.endswith("result.racers")
+                            and item.severity is FindingSeverity.UNCONFIRMED
+                            for item in empty_report.findings))
+        self.assertEqual(empty_report.result_status, ValidationStatus.UNCONFIRMED)
+
+    def test_nonempty_racer_maps_keep_normal_validation(self) -> None:
+        def populate(race: dict) -> None:
+            race["racers"] = {str(number): schema_racer(ENTRY_SCHEMA, number) for number in (1, 6)}
+            race["preview"]["racers"] = {
+                str(number): schema_racer(PREVIEW_RACER_SCHEMA, number) for number in (1, 6)
+            }
+            race["result"]["racers"] = {
+                str(number): schema_racer(RESULT_RACER_SCHEMA, number) for number in (1, 6)
+            }
+
+        report = validate_payload(mutate_payload(populate), TARGET)
+        racer_findings = [item for item in report.findings if ".racers." in item.field_path]
+        self.assertFalse(any(item.code == "empty_racers_map" for item in report.findings))
+        self.assertFalse(any(item.code in {"invalid_entry_key", "entry_number_out_of_range", "key_value_mismatch"}
+                             for item in racer_findings))
+        self.assertFalse(any(item.severity is FindingSeverity.ERROR for item in racer_findings))
+
+    def test_validator_version_defaults_are_in_sync(self) -> None:
+        self.assertEqual(VALIDATOR_VERSION, "phase1-validator-6")
+        self.assertEqual(self.sample_run_result().validator_version, VALIDATOR_VERSION)
+
+    def test_race_number_keys_require_canonical_strings_from_one_to_twelve(self) -> None:
+        document = json.loads(valid_payload())
+        race = document["programs"]["stadiums"]["3"]["races"]["1"]
+        races: dict[str, dict] = {}
+        for key in ("1", "12"):
+            record = json.loads(json.dumps(race))
+            record["race_number"] = int(key)
+            record["preview"]["race_number"] = int(key)
+            record["result"]["race_number"] = int(key)
+            races[key] = record
+        document["programs"]["stadiums"]["3"]["races"] = races
+        report = validate_payload(json.dumps(document).encode("utf-8"), TARGET)
+        self.assertFalse(any(item.code == "invalid_race_key" for item in report.findings))
+        self.assertEqual(report.race_counts[3], 2)
+
+    def test_invalid_race_number_keys_are_reported_and_skipped(self) -> None:
+        for key in ("0", "13", "01", "1.0"):
+            with self.subTest(race_key=key):
+                document = json.loads(valid_payload())
+                race = document["programs"]["stadiums"]["3"]["races"].pop("1")
+                document["programs"]["stadiums"]["3"]["races"][key] = race
+                report = validate_payload(json.dumps(document).encode("utf-8"), TARGET)
+                path = f"programs.stadiums.3.races.{key}"
+                findings = [item for item in report.findings if item.field_path == path]
+                self.assertEqual(len(findings), 1)
+                self.assertEqual(findings[0].code, "invalid_race_key")
+                self.assertEqual(findings[0].severity, FindingSeverity.ERROR)
+                self.assertEqual(findings[0].actual_type, key)
+                self.assertFalse(any(item.field_path.startswith(path + ".") for item in report.findings))
+
+    def test_frame_number_keys_require_canonical_strings_across_all_racer_maps(self) -> None:
+        for key in ("01", "1.0"):
+            with self.subTest(entry_key=key):
+                def set_invalid_keys(race: dict) -> None:
+                    race["racers"] = {key: schema_racer(ENTRY_SCHEMA, 1)}
+                    race["preview"]["racers"] = {key: schema_racer(PREVIEW_RACER_SCHEMA, 1)}
+                    race["result"]["racers"] = {key: schema_racer(RESULT_RACER_SCHEMA, 1)}
+
+                report = validate_payload(mutate_payload(set_invalid_keys), TARGET)
+                expected_paths = {
+                    f"programs.stadiums.3.races.1{section}.racers.{key}"
+                    for section in ("", ".preview", ".result")
+                }
+                invalid_findings = [item for item in report.findings if item.code == "invalid_entry_key"]
+                self.assertEqual({item.field_path for item in invalid_findings}, expected_paths)
+                self.assertTrue(all(item.severity is FindingSeverity.ERROR for item in invalid_findings))
+                self.assertFalse(any(item.field_path.startswith(path + ".")
+                                     for item in report.findings for path in expected_paths))
+
+    def test_valid_frame_keys_one_and_six_apply_to_all_racer_maps(self) -> None:
+        def set_valid_keys(race: dict) -> None:
+            race["racers"] = {str(number): schema_racer(ENTRY_SCHEMA, number) for number in (1, 6)}
+            race["preview"]["racers"] = {
+                str(number): schema_racer(PREVIEW_RACER_SCHEMA, number) for number in (1, 6)
+            }
+            race["result"]["racers"] = {
+                str(number): schema_racer(RESULT_RACER_SCHEMA, number) for number in (1, 6)
+            }
+
+        report = validate_payload(mutate_payload(set_valid_keys), TARGET)
+        self.assertFalse(any(item.code in {"invalid_entry_key", "entry_number_out_of_range", "key_value_mismatch"}
+                             for item in report.findings))
 
     def test_racer_frame_keys_must_be_between_one_and_six_in_all_sections(self) -> None:
         def set_racers(race: dict) -> None:

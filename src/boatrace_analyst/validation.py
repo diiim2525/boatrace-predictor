@@ -19,9 +19,11 @@ from .models import (
 from .venues import VENUE_BY_CODE
 
 
-VALIDATOR_VERSION = "phase1-validator-5"
+VALIDATOR_VERSION = "phase1-validator-6"
 SCHEMA_VERSION = "boatraceopenapi-v1"
 AGGREGATION_VERSION = "phase1-finding-groups-2"
+VALID_RACE_KEYS = frozenset(str(number) for number in range(1, 13))
+VALID_ENTRY_KEYS = frozenset(str(number) for number in range(1, 7))
 
 RACE_SCHEMA = {
     "date": "string", "stadium_number": "integer", "race_number": "integer",
@@ -176,13 +178,12 @@ def validate_payload(raw: bytes, target_date: date) -> ValidationReport:
 
         for race_key, race in races.items():
             race_path = f"{stadium_path}.races.{race_key}"
-            try:
-                race_number = int(race_key)
-            except (TypeError, ValueError):
+            if not isinstance(race_key, str) or race_key not in VALID_RACE_KEYS:
                 local.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_race_key", race_path,
-                    "Race key is not an integer string", venue_code=venue_code,
-                    expected="integer string", actual=_json_type(race_key)))
+                    "Race key must be the canonical string from 1 to 12", venue_code=venue_code,
+                    expected="canonical string integer 1..12", actual=str(race_key)))
                 continue
+            race_number = int(race_key)
             if not isinstance(race, dict):
                 local.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_race_record", race_path,
                     "Race record must be an object", venue_code=venue_code, race_number=race_number,
@@ -303,16 +304,24 @@ def _validate_racer_map(
 ) -> None:
     if not isinstance(value, dict):
         return  # Parent field validation already records missing, null, or wrong type.
+    if not value:
+        findings.append(_finding(
+            FindingScope.RACE,
+            FindingSeverity.UNCONFIRMED,
+            "empty_racers_map",
+            path,
+            "Racer map is empty; racer data availability is unconfirmed",
+            venue_code=venue_code,
+            race_number=race_number,
+            expected="non-empty object",
+            actual="empty object",
+        ))
+        return
     for entry_key, racer in value.items():
         racer_path = f"{path}.{entry_key}"
-        try:
-            entry_number = int(entry_key)
-        except (TypeError, ValueError):
-            findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_entry_key", racer_path,
-                "Entry key must be an integer string", venue_code=venue_code, race_number=race_number,
-                expected="integer string", actual=_json_type(entry_key)))
+        entry_number = _parse_entry_key(entry_key, racer_path, findings, venue_code, race_number)
+        if entry_number is None:
             continue
-        _check_entry_number_range(entry_key, entry_number, racer_path, findings, venue_code, race_number)
         if not isinstance(racer, dict):
             findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_racer_record", racer_path,
                 "Racer record must be an object", venue_code=venue_code, race_number=race_number,
@@ -327,16 +336,24 @@ def _validate_racer_map(
 def _validate_preview_racers(value: Any, path: str, findings: list[ValidationFinding], venue_code: int, race_number: int) -> None:
     if not isinstance(value, dict):
         return
+    if not value:
+        findings.append(_finding(
+            FindingScope.RACE,
+            FindingSeverity.UNCONFIRMED,
+            "empty_racers_map",
+            path,
+            "Racer map is empty; preview racer data availability is unconfirmed",
+            venue_code=venue_code,
+            race_number=race_number,
+            expected="non-empty object",
+            actual="empty object",
+        ))
+        return
     for entry_key, racer in value.items():
         racer_path = f"{path}.{entry_key}"
-        try:
-            entry_number = int(entry_key)
-        except (TypeError, ValueError):
-            findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_entry_key", racer_path,
-                "Entry key must be an integer string", venue_code=venue_code, race_number=race_number,
-                expected="integer string", actual=_json_type(entry_key)))
+        entry_number = _parse_entry_key(entry_key, racer_path, findings, venue_code, race_number)
+        if entry_number is None:
             continue
-        _check_entry_number_range(entry_key, entry_number, racer_path, findings, venue_code, race_number)
         if not isinstance(racer, dict):
             findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_preview_racer", racer_path,
                 "Preview racer record must be an object", venue_code=venue_code, race_number=race_number,
@@ -356,27 +373,36 @@ def _validate_preview_racers(value: Any, path: str, findings: list[ValidationFin
                         expected="object", actual=_json_type(part)))
 
 
-def _check_entry_number_range(
+def _parse_entry_key(
     entry_key: Any,
-    entry_number: int,
     racer_path: str,
     findings: list[ValidationFinding],
     venue_code: int,
     race_number: int,
-) -> None:
-    if 1 <= entry_number <= 6:
-        return
-    findings.append(_finding(
-        FindingScope.RACE,
-        FindingSeverity.ERROR,
-        "entry_number_out_of_range",
-        racer_path,
-        "Racer frame key must be between 1 and 6",
-        venue_code=venue_code,
-        race_number=race_number,
-        expected="1..6",
-        actual=str(entry_key),
-    ))
+) -> int | None:
+    if not isinstance(entry_key, str):
+        findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_entry_key", racer_path,
+            "Entry key must be a canonical string from 1 to 6", venue_code=venue_code,
+            race_number=race_number, expected="canonical string integer 1..6", actual=_json_type(entry_key)))
+        return None
+    try:
+        entry_number = int(entry_key)
+    except ValueError:
+        findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_entry_key", racer_path,
+            "Entry key must be a canonical string from 1 to 6", venue_code=venue_code,
+            race_number=race_number, expected="canonical string integer 1..6", actual=entry_key))
+        return None
+    if str(entry_number) != entry_key:
+        findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "invalid_entry_key", racer_path,
+            "Entry key must use its canonical decimal string form", venue_code=venue_code,
+            race_number=race_number, expected="canonical string integer 1..6", actual=entry_key))
+        return None
+    if entry_key not in VALID_ENTRY_KEYS:
+        findings.append(_finding(FindingScope.RACE, FindingSeverity.ERROR, "entry_number_out_of_range", racer_path,
+            "Racer frame key must be between 1 and 6", venue_code=venue_code, race_number=race_number,
+            expected="1..6", actual=entry_key))
+        return None
+    return entry_number
 
 
 def _validate_payouts(value: Any, path: str, findings: list[ValidationFinding], venue_code: int, race_number: int) -> None:
