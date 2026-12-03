@@ -156,6 +156,69 @@ class VenueOutcome:
         }
 
 
+def summarize_venue_outcomes(outcomes: list[VenueOutcome]) -> dict[str, Any]:
+    """Return independent JSON, fetch, calendar, and validation counts for all venues."""
+    json_states = tuple(state.value for state in JsonPresence)
+    calendar_states = tuple(state.value for state in CalendarStatus)
+    validation_states = tuple(state.value for state in ValidationStatus)
+
+    json_calendar_combinations = {
+        json_state: {
+            calendar_state: sum(
+                outcome.json_presence.value == json_state
+                and outcome.calendar_status.value == calendar_state
+                for outcome in outcomes
+            )
+            for calendar_state in calendar_states
+        }
+        for json_state in json_states
+    }
+    json_presence_counts = {
+        state: sum(outcome.json_presence.value == state for outcome in outcomes)
+        for state in json_states
+    }
+    calendar_counts = {
+        state: sum(outcome.calendar_status.value == state for outcome in outcomes)
+        for state in calendar_states
+    }
+    validation_counts = {
+        state: sum(outcome.validation_status.value == state for outcome in outcomes)
+        for state in validation_states
+    }
+    data_status_counts = {
+        state.value: sum(outcome.data_status.value == state.value for outcome in outcomes)
+        for state in DataStatus
+    }
+    venue_codes = [outcome.venue_code for outcome in outcomes]
+    expected_codes = set(range(1, 25))
+    matrix_total = sum(
+        count for json_counts in json_calendar_combinations.values()
+        for count in json_counts.values()
+    )
+
+    return {
+        "total_venues": len(outcomes),
+        "json_data_present": json_presence_counts[JsonPresence.PRESENT.value],
+        "json_data_absent": json_presence_counts[JsonPresence.ABSENT.value],
+        "json_not_observed": json_presence_counts[JsonPresence.NOT_OBSERVED.value],
+        "json_presence_counts": json_presence_counts,
+        "fetch_failed": sum(outcome.fetch_status is FetchStatus.FAILED for outcome in outcomes),
+        "data_status_counts": data_status_counts,
+        "calendar_scheduled": calendar_counts[CalendarStatus.SCHEDULED.value],
+        "calendar_no_event": calendar_counts[CalendarStatus.NO_EVENT.value],
+        "calendar_unconfirmed": calendar_counts[CalendarStatus.UNCONFIRMED.value],
+        "calendar_status_counts": calendar_counts,
+        "validation_status_counts": validation_counts,
+        "scheduled_json_absent": json_calendar_combinations[JsonPresence.ABSENT.value][CalendarStatus.SCHEDULED.value],
+        "no_event_json_absent": json_calendar_combinations[JsonPresence.ABSENT.value][CalendarStatus.NO_EVENT.value],
+        "json_calendar_combinations": json_calendar_combinations,
+        "matrix_total": matrix_total,
+        "complete_24_venue_set": (
+            len(outcomes) == 24 and set(venue_codes) == expected_codes and matrix_total == 24
+        ),
+    }
+
+
 @dataclass
 class RunResult:
     run_id: str
@@ -219,6 +282,7 @@ class RunResult:
             "venue_count": len(self.outcomes),
             "finding_total_occurrences": self.finding_total_occurrences,
             "finding_aggregates": [group.to_dict() for group in self.finding_aggregates],
+            "venue_summary": summarize_venue_outcomes(self.outcomes),
             "venues": [outcome.to_dict() for outcome in self.outcomes],
         }
 

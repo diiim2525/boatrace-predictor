@@ -18,7 +18,8 @@ from boatrace_analyst import cli
 from boatrace_analyst.config import AppConfig, REPOSITORY_ROOT, require_database_write_permission
 from boatrace_analyst.models import (
     CalendarStatus, DataStatus, FetchResponse, FetchStatus, FindingScope, FindingSeverity,
-    JsonPresence, RunResult, ValidationFinding, ValidationStatus,
+    JsonPresence, RunResult, ValidationFinding, ValidationStatus, VenueOutcome,
+    summarize_venue_outcomes,
 )
 from boatrace_analyst.postgres import PostgresHistoryRepository
 from boatrace_analyst.repository import (
@@ -92,6 +93,24 @@ def schema_racer(schema: dict[str, str], entry_number: int) -> dict[str, object]
         elif expected_type == "integer":
             record[field_name] = 1
     return record
+
+
+def report_venue_outcomes(codes: list[int | None]) -> list[VenueOutcome]:
+    json_states = (JsonPresence.PRESENT, JsonPresence.ABSENT, JsonPresence.NOT_OBSERVED)
+    calendar_states = (CalendarStatus.SCHEDULED, CalendarStatus.NO_EVENT, CalendarStatus.UNCONFIRMED)
+    validation_states = (ValidationStatus.VALID, ValidationStatus.INVALID, ValidationStatus.UNCONFIRMED)
+    outcomes = []
+    for index, code in enumerate(codes):
+        json_presence = json_states[index % len(json_states)]
+        outcomes.append(VenueOutcome(
+            venue_code=code,  # type: ignore[arg-type]
+            venue_name=f"venue-{code}",
+            fetch_status=FetchStatus.FAILED if json_presence is JsonPresence.NOT_OBSERVED else FetchStatus.SUCCESS,
+            json_presence=json_presence,
+            validation_status=validation_states[index % len(validation_states)],
+            calendar_status=calendar_states[(index // len(calendar_states)) % len(calendar_states)],
+        ))
+    return outcomes
 
 
 def with_result_racers(racers: dict[str, object]) -> bytes:
@@ -263,6 +282,175 @@ class Phase1Tests(unittest.TestCase):
         self.assertEqual(result.validation_status, ValidationStatus.UNCONFIRMED)
         self.assertTrue(all(item.calendar_status is CalendarStatus.UNCONFIRMED for code, item in by_code.items() if code != 3))
         self.assertTrue(all(item.json_presence is JsonPresence.ABSENT for code, item in by_code.items() if code != 3))
+
+    def test_all_json_calendar_combinations_are_kept_distinct_in_24_venue_report(self) -> None:
+        document = {
+            "programs": {
+                "stadiums": {
+                    str(code): {"races": {"1": {}}}
+                    for code in (1, 2, 3)
+                }
+            }
+        }
+        report = ValidationReport(
+            document=document, file_status=ValidationStatus.VALID,
+            venue_findings={1: [], 2: [], 3: []}, race_counts={1: 12, 2: 8, 3: 4},
+            prediction_status=ValidationStatus.VALID, validation_status=ValidationStatus.VALID,
+            preview_status=ValidationStatus.VALID, result_status=ValidationStatus.UNCONFIRMED,
+        )
+        states = {
+            1: CalendarStatus.SCHEDULED,
+            2: CalendarStatus.NO_EVENT,
+            3: CalendarStatus.UNCONFIRMED,
+            4: CalendarStatus.SCHEDULED,
+            5: CalendarStatus.NO_EVENT,
+            6: CalendarStatus.UNCONFIRMED,
+        }
+
+        class MatrixCalendar:
+            def status_for(self, venue_code: int, target_date: date):
+                state = states.get(venue_code, CalendarStatus.UNCONFIRMED)
+                source = f"mock://calendar/{venue_code}" if venue_code in states else None
+                evidence = f"mock evidence for {venue_code}" if venue_code in states else "unconfirmed"
+                return state, source, evidence
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "boatrace_analyst.service.validate_payload", return_value=report
+        ):
+            result = run_ingestion(
+                self.config(Path(directory) / "history.ndjson"), source=FakeSource(b"{}"),
+                calendar_provider=MatrixCalendar(),
+            )
+
+        by_code = {item.venue_code: item for item in result.outcomes}
+        self.assertEqual(len(by_code), 24)
+        expected = {
+            1: (JsonPresence.PRESENT, CalendarStatus.SCHEDULED),
+            2: (JsonPresence.PRESENT, CalendarStatus.NO_EVENT),
+            3: (JsonPresence.PRESENT, CalendarStatus.UNCONFIRMED),
+            4: (JsonPresence.ABSENT, CalendarStatus.SCHEDULED),
+            5: (JsonPresence.ABSENT, CalendarStatus.NO_EVENT),
+            6: (JsonPresence.ABSENT, CalendarStatus.UNCONFIRMED),
+        }
+        for code, (presence, calendar_status) in expected.items():
+            with self.subTest(venue_code=code):
+                self.assertEqual(by_code[code].json_presence, presence)
+                self.assertEqual(by_code[code].calendar_status, calendar_status)
+        self.assertEqual(by_code[1].race_count, 12)
+        self.assertEqual(by_code[1].calendar_source, "mock://calendar/1")
+        self.assertEqual(by_code[1].calendar_evidence, "mock evidence for 1")
+        self.assertEqual(by_code[4].validation_status, ValidationStatus.INVALID)
+        self.assertTrue(any(item.code == "scheduled_venue_json_absent" for item in by_code[4].findings))
+        self.assertEqual(by_code[5].validation_status, ValidationStatus.VALID)
+        self.assertEqual(by_code[6].validation_status, ValidationStatus.UNCONFIRMED)
+
+        summary = result.to_dict()["venue_summary"]
+        self.assertEqual(summary["total_venues"], 24)
+        self.assertTrue(summary["complete_24_venue_set"])
+        self.assertEqual(summary["matrix_total"], 24)
+        self.assertEqual(summary["json_data_present"], 3)
+        self.assertEqual(summary["json_data_absent"], 21)
+        self.assertEqual(summary["data_status_counts"][DataStatus.SUCCESS.value], 3)
+        self.assertEqual(summary["data_status_counts"][DataStatus.JSON_ABSENT.value], 21)
+        self.assertEqual(summary["scheduled_json_absent"], 1)
+        self.assertEqual(summary["no_event_json_absent"], 1)
+        combinations = summary["json_calendar_combinations"]
+        self.assertEqual(combinations["present"]["scheduled"], 1)
+        self.assertEqual(combinations["present"]["no_event"], 1)
+        self.assertEqual(combinations["present"]["unconfirmed"], 1)
+        self.assertEqual(combinations["absent"]["scheduled"], 1)
+        self.assertEqual(combinations["absent"]["no_event"], 1)
+        self.assertEqual(combinations["absent"]["unconfirmed"], 19)
+
+    def test_confirmed_no_event_does_not_overwrite_file_validation_result(self) -> None:
+        document = json.loads(valid_payload(3))
+        report = ValidationReport(
+            document=document, file_status=ValidationStatus.VALID,
+            venue_findings={3: []}, race_counts={3: 1},
+            prediction_status=ValidationStatus.INVALID, validation_status=ValidationStatus.INVALID,
+            preview_status=ValidationStatus.UNCONFIRMED, result_status=ValidationStatus.UNCONFIRMED,
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "boatrace_analyst.service.validate_payload", return_value=report
+        ):
+            result = run_ingestion(
+                self.config(Path(directory) / "history.ndjson"), source=FakeSource(valid_payload(3)),
+                calendar_provider=NoEventCalendar(),
+            )
+        venue = next(item for item in result.outcomes if item.venue_code == 5)
+        self.assertEqual(venue.json_presence, JsonPresence.ABSENT)
+        self.assertEqual(venue.calendar_status, CalendarStatus.NO_EVENT)
+        self.assertEqual(venue.validation_status, ValidationStatus.VALID)
+        self.assertEqual(result.validation_status, ValidationStatus.INVALID)
+        self.assertEqual(result.prediction_status, ValidationStatus.INVALID)
+
+    def test_venue_summary_requires_exactly_one_of_each_24_codes_and_conserves_matrix_total(self) -> None:
+        cases = (
+            ("complete", list(range(1, 25)), True),
+            ("23 venues", list(range(1, 24)), False),
+            ("duplicate code", [*range(1, 24), 23], False),
+            ("missing code", [*range(1, 24), None], False),
+        )
+        for name, codes, expected_complete in cases:
+            with self.subTest(case=name):
+                outcomes = report_venue_outcomes(codes)
+                summary = summarize_venue_outcomes(outcomes)
+                combination_total = sum(
+                    count
+                    for per_calendar_state in summary["json_calendar_combinations"].values()
+                    for count in per_calendar_state.values()
+                )
+                self.assertEqual(summary["complete_24_venue_set"], expected_complete)
+                self.assertEqual(summary["matrix_total"], len(outcomes))
+                self.assertEqual(combination_total, len(outcomes))
+
+    def test_step_summary_uses_venue_summary_for_complete_incomplete_and_duplicate_sets(self) -> None:
+        cases = (
+            ("24 venues", list(range(1, 25)), "24/24", True),
+            ("23 venues", list(range(1, 24)), "23/23", False),
+            ("duplicate code", [*range(1, 24), 23], "24/24", False),
+        )
+        conflicting_display_venue = {
+            "venue_code": 99, "venue_name": "display-only", "fetch_status": "failed",
+            "data_status": "fetch_failed", "json_presence": "absent",
+            "validation_status": "invalid", "calendar_status": "no_event",
+            "race_count": None, "calendar_source": "mock://display", "calendar_evidence": "display only",
+        }
+
+        for name, codes, total_label, expected_complete in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                outcomes = report_venue_outcomes(codes)
+                summary = summarize_venue_outcomes(outcomes)
+                run = self.sample_run_result().to_dict()
+                run["venue_summary"] = summary
+                # Deliberately conflict with the summary to prove the CLI does not recalculate it.
+                run["venues"] = [conflicting_display_venue]
+                path = Path(directory) / "summary.md"
+                with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(path)}, clear=False):
+                    cli._write_github_summary(run)
+                output = path.read_text(encoding="utf-8")
+
+                self.assertIn(
+                    f"24場照合合計: {total_label}; コードが1〜24を網羅={expected_complete}", output
+                )
+                self.assertIn(
+                    f"JSON収録状態: あり={summary['json_data_present']}, なし={summary['json_data_absent']}, "
+                    f"未観測={summary['json_not_observed']}; 取得失敗={summary['fetch_failed']}",
+                    output,
+                )
+                self.assertIn(
+                    f"開催予定状態: 予定あり={summary['calendar_scheduled']}, "
+                    f"予定なし確認={summary['calendar_no_event']}, "
+                    f"未確認={summary['calendar_unconfirmed']}",
+                    output,
+                )
+                self.assertIn(
+                    f"予定あり・JSON未掲載={summary['scheduled_json_absent']}, "
+                    f"予定なし・JSONなし={summary['no_event_json_absent']}",
+                    output,
+                )
+                self.assertIn("| absent |", output)
+                self.assertIn("display-only", output)
 
     def test_target_date_mismatch_is_invalid_and_not_rewritten(self) -> None:
         raw = valid_payload(target=date(2026, 11, 26))
@@ -1276,8 +1464,14 @@ class Phase1Tests(unittest.TestCase):
             run["verification_status"] = "unconfirmed"
             run["finding_total_occurrences"] = 4
             run["finding_aggregates"] = [{"severity": "info", "occurrence_count": 2}]
-            run["venues"] = [{"data_status": "success", "validation_status": "unconfirmed",
-                              "calendar_status": "unconfirmed"}]
+            outcome = VenueOutcome(
+                venue_code=3, venue_name="江戸川", fetch_status=FetchStatus.SUCCESS,
+                json_presence=JsonPresence.PRESENT, validation_status=ValidationStatus.UNCONFIRMED,
+                calendar_status=CalendarStatus.UNCONFIRMED, race_count=12,
+                calendar_source="mock://calendar/3", calendar_evidence="mock evidence",
+            )
+            run["venue_summary"] = summarize_venue_outcomes([outcome])
+            run["venues"] = [outcome.to_dict()]
             with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(path)}, clear=False):
                 cli._write_github_summary(run)
             text = path.read_text(encoding="utf-8")
@@ -1285,6 +1479,11 @@ class Phase1Tests(unittest.TestCase):
             self.assertIn("success", text)
             self.assertIn("Finding総数: 4", text)
             self.assertIn("info=2", text)
+            self.assertIn("JSON収録状態: あり=1", text)
+            self.assertIn("24場照合合計: 1/1", text)
+            self.assertIn("開催予定は、実際にレースが開催された証明ではありません。", text)
+            self.assertIn("mock://calendar/3", text)
+            self.assertIn("mock evidence", text)
 
     def test_workflow_is_manual_only_keeps_artifact_on_nonzero_and_retains_30_days(self) -> None:
         workflow = (REPOSITORY_ROOT / ".github" / "workflows" / "phase1-ingestion.yml").read_text(encoding="utf-8")

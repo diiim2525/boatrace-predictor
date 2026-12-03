@@ -92,9 +92,17 @@ def _write_github_summary(run: dict[str, object]) -> None:
     if not summary_path:
         return
     venues = run.get("venues") if isinstance(run.get("venues"), list) else []
-    data_counts = Counter(item.get("data_status", "unknown") for item in venues if isinstance(item, dict))
-    validation_counts = Counter(item.get("validation_status", "unknown") for item in venues if isinstance(item, dict))
-    calendar_counts = Counter(item.get("calendar_status", "unknown") for item in venues if isinstance(item, dict))
+    raw_venue_summary = run.get("venue_summary")
+    venue_summary = raw_venue_summary if isinstance(raw_venue_summary, dict) else {}
+    data_counts = _summary_group(venue_summary, "data_status_counts")
+    validation_counts = _summary_group(venue_summary, "validation_status_counts")
+    calendar_counts = _summary_group(venue_summary, "calendar_status_counts")
+    json_presence_counts = _summary_group(venue_summary, "json_presence_counts")
+    json_calendar_counts = _summary_group(venue_summary, "json_calendar_combinations")
+    absent_calendar_counts = _summary_group(json_calendar_counts, "absent")
+    report_venue_total = venue_summary.get("total_venues", "unknown")
+    matrix_total = venue_summary.get("matrix_total", "unknown")
+    venue_set_complete = venue_summary.get("complete_24_venue_set", False)
     aggregates = run.get("finding_aggregates") if isinstance(run.get("finding_aggregates"), list) else []
     groups_by_severity: Counter[str] = Counter()
     for group in aggregates:
@@ -114,6 +122,32 @@ def _write_github_summary(run: dict[str, object]) -> None:
         f"- 24場の取得状態: {json.dumps(dict(sorted(data_counts.items())), ensure_ascii=False)}",
         f"- 24場の検証状態: {json.dumps(dict(sorted(validation_counts.items())), ensure_ascii=False)}",
         f"- 24場の開催状態: {json.dumps(dict(sorted(calendar_counts.items())), ensure_ascii=False)}",
+        f"- JSON収録状態: あり={json_presence_counts.get('present', 0)}, なし={json_presence_counts.get('absent', 0)}, 未観測={json_presence_counts.get('not_observed', 0)}; 取得失敗={venue_summary.get('fetch_failed', 0)}",
+        f"- 開催予定状態: 予定あり={calendar_counts.get('scheduled', 0)}, 予定なし確認={calendar_counts.get('no_event', 0)}, 未確認={calendar_counts.get('unconfirmed', 0)}",
+        f"- 照合: 予定あり・JSON未掲載={absent_calendar_counts.get('scheduled', 0)}, 予定なし・JSONなし={absent_calendar_counts.get('no_event', 0)}",
+        f"- 24場照合合計: {matrix_total}/{report_venue_total}; コードが1〜24を網羅={venue_set_complete}",
+        "- JSON収録状態×開催予定状態:",
+        "| JSON状態 | 予定あり | 予定なし確認 | 未確認 |",
+        "| --- | ---: | ---: | ---: |",
+        *[
+            f"| {json_state} | {_summary_group(json_calendar_counts, json_state).get('scheduled', 0)} | {_summary_group(json_calendar_counts, json_state).get('no_event', 0)} | {_summary_group(json_calendar_counts, json_state).get('unconfirmed', 0)} |"
+            for json_state in ("present", "absent", "not_observed")
+        ],
+        "",
+        "開催予定は、実際にレースが開催された証明ではありません。",
+        "",
+        "### 場別状態",
+        "",
+        "| 場コード | 場名 | 取得 | DataStatus | JSON内 | 開催予定 | 検証 | レース数 | カレンダー取得元 | 根拠 |",
+        "| ---: | --- | --- | --- | --- | --- | --- | ---: | --- | --- |",
+        *[
+            "| " + " | ".join(_summary_cell(item.get(key)) for key in (
+                "venue_code", "venue_name", "fetch_status", "data_status", "json_presence",
+                "calendar_status", "validation_status", "race_count", "calendar_source",
+                "calendar_evidence",
+            )) + " |"
+            for item in venues if isinstance(item, dict)
+        ],
         "",
     ]
     try:
@@ -121,6 +155,17 @@ def _write_github_summary(run: dict[str, object]) -> None:
             stream.write("\n".join(lines))
     except OSError:
         print("GitHub Step Summaryの書き込みに失敗しました。", file=sys.stderr)
+
+
+def _summary_cell(value: object) -> str:
+    if value is None:
+        return "—"
+    return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _summary_group(summary: dict[str, object], key: str) -> dict[str, object]:
+    value = summary.get(key)
+    return value if isinstance(value, dict) else {}
 
 
 if __name__ == "__main__":
