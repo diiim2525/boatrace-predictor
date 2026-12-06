@@ -100,6 +100,10 @@ def _write_github_summary(run: dict[str, object]) -> None:
     json_presence_counts = _summary_group(venue_summary, "json_presence_counts")
     json_calendar_counts = _summary_group(venue_summary, "json_calendar_combinations")
     absent_calendar_counts = _summary_group(json_calendar_counts, "absent")
+    daily_json_fetch_status = venue_summary.get("daily_json_fetch_status", "unknown")
+    daily_json_request_count = venue_summary.get("daily_json_request_count", "unknown")
+    failed_affected_venues = venue_summary.get("daily_json_fetch_failed_affected_venue_count", "unknown")
+    fetch_status_matches = venue_summary.get("venue_fetch_status_matches_daily_json", False)
     report_venue_total = venue_summary.get("total_venues", "unknown")
     matrix_total = venue_summary.get("matrix_total", "unknown")
     venue_set_complete = venue_summary.get("complete_24_venue_set", False)
@@ -119,10 +123,13 @@ def _write_github_summary(run: dict[str, object]) -> None:
         f"- 保存状態: `{run.get('persistence_status', 'unknown')}`",
         f"- Finding総数: {run.get('finding_total_occurrences', 0)}",
         f"- Finding件数（severity別）: error={groups_by_severity['error']}, unconfirmed={groups_by_severity['unconfirmed']}, info={groups_by_severity['info']}",
-        f"- 24場の取得状態: {json.dumps(dict(sorted(data_counts.items())), ensure_ascii=False)}",
+        f"- 日次JSON取得状態: `{daily_json_fetch_status}`（日次JSON取得要求数={daily_json_request_count}）",
+        f"- 日次JSON取得失敗の影響場数: {failed_affected_venues}",
+        f"- 場別DataStatus内訳（取得試行回数ではありません）: {json.dumps(dict(sorted(data_counts.items())), ensure_ascii=False)}",
+        f"- 場別fetch状態との整合: {fetch_status_matches}",
         f"- 24場の検証状態: {json.dumps(dict(sorted(validation_counts.items())), ensure_ascii=False)}",
         f"- 24場の開催状態: {json.dumps(dict(sorted(calendar_counts.items())), ensure_ascii=False)}",
-        f"- JSON収録状態: あり={json_presence_counts.get('present', 0)}, なし={json_presence_counts.get('absent', 0)}, 未観測={json_presence_counts.get('not_observed', 0)}; 取得失敗={venue_summary.get('fetch_failed', 0)}",
+        f"- JSON収録状態: あり={json_presence_counts.get('present', 0)}, なし={json_presence_counts.get('absent', 0)}, 未観測={json_presence_counts.get('not_observed', 0)}",
         f"- 開催予定状態: 予定あり={calendar_counts.get('scheduled', 0)}, 予定なし確認={calendar_counts.get('no_event', 0)}, 未確認={calendar_counts.get('unconfirmed', 0)}",
         f"- 照合: 予定あり・JSON未掲載={absent_calendar_counts.get('scheduled', 0)}, 予定なし・JSONなし={absent_calendar_counts.get('no_event', 0)}",
         f"- 24場照合合計: {matrix_total}/{report_venue_total}; コードが1〜24を網羅={venue_set_complete}",
@@ -138,12 +145,12 @@ def _write_github_summary(run: dict[str, object]) -> None:
         "",
         "### 場別状態",
         "",
-        "| 場コード | 場名 | 取得 | DataStatus | JSON内 | 開催予定 | 検証 | レース数 | カレンダー取得元 | 根拠 |",
-        "| ---: | --- | --- | --- | --- | --- | --- | ---: | --- | --- |",
+        "| 場コード | 場名 | JSON内 | 開催予定 | 検証 | レース数 | カレンダー取得元 | 根拠 |",
+        "| ---: | --- | --- | --- | --- | ---: | --- | --- |",
         *[
             "| " + " | ".join(_summary_cell(item.get(key)) for key in (
-                "venue_code", "venue_name", "fetch_status", "data_status", "json_presence",
-                "calendar_status", "validation_status", "race_count", "calendar_source",
+                "venue_code", "venue_name", "json_presence", "calendar_status",
+                "validation_status", "race_count", "calendar_source",
                 "calendar_evidence",
             )) + " |"
             for item in venues if isinstance(item, dict)

@@ -145,7 +145,6 @@ class VenueOutcome:
         return {
             "venue_code": self.venue_code,
             "venue_name": self.venue_name,
-            "fetch_status": self.fetch_status.value,
             "json_presence": self.json_presence.value,
             "data_status": self.data_status.value,
             "validation_status": self.validation_status.value,
@@ -156,8 +155,11 @@ class VenueOutcome:
         }
 
 
-def summarize_venue_outcomes(outcomes: list[VenueOutcome]) -> dict[str, Any]:
-    """Return independent JSON, fetch, calendar, and validation counts for all venues."""
+def summarize_venue_outcomes(
+    outcomes: list[VenueOutcome],
+    daily_json_fetch_status: FetchStatus | str | None = None,
+) -> dict[str, Any]:
+    """Summarize one daily JSON response separately from each venue's JSON presence."""
     json_states = tuple(state.value for state in JsonPresence)
     calendar_states = tuple(state.value for state in CalendarStatus)
     validation_states = tuple(state.value for state in ValidationStatus)
@@ -191,6 +193,23 @@ def summarize_venue_outcomes(outcomes: list[VenueOutcome]) -> dict[str, Any]:
     }
     venue_codes = [outcome.venue_code for outcome in outcomes]
     expected_codes = set(range(1, 25))
+    outcome_fetch_statuses = {outcome.fetch_status.value for outcome in outcomes}
+    if daily_json_fetch_status is None:
+        if not outcome_fetch_statuses:
+            normalized_daily_fetch_status = FetchStatus.NOT_ATTEMPTED.value
+        elif len(outcome_fetch_statuses) == 1:
+            normalized_daily_fetch_status = next(iter(outcome_fetch_statuses))
+        else:
+            normalized_daily_fetch_status = "inconsistent"
+    else:
+        normalized_daily_fetch_status = str(_enum_value(daily_json_fetch_status))
+    daily_json_request_count: int | None
+    if normalized_daily_fetch_status in {FetchStatus.SUCCESS.value, FetchStatus.FAILED.value}:
+        daily_json_request_count = 1
+    elif normalized_daily_fetch_status == FetchStatus.NOT_ATTEMPTED.value:
+        daily_json_request_count = 0
+    else:
+        daily_json_request_count = None
     matrix_total = sum(
         count for json_counts in json_calendar_combinations.values()
         for count in json_counts.values()
@@ -202,7 +221,14 @@ def summarize_venue_outcomes(outcomes: list[VenueOutcome]) -> dict[str, Any]:
         "json_data_absent": json_presence_counts[JsonPresence.ABSENT.value],
         "json_not_observed": json_presence_counts[JsonPresence.NOT_OBSERVED.value],
         "json_presence_counts": json_presence_counts,
-        "fetch_failed": sum(outcome.fetch_status is FetchStatus.FAILED for outcome in outcomes),
+        "daily_json_fetch_status": normalized_daily_fetch_status,
+        "daily_json_request_count": daily_json_request_count,
+        "daily_json_fetch_failed_affected_venue_count": (
+            len(outcomes) if normalized_daily_fetch_status == FetchStatus.FAILED.value else 0
+        ),
+        "venue_fetch_status_matches_daily_json": (
+            not outcome_fetch_statuses or outcome_fetch_statuses == {normalized_daily_fetch_status}
+        ),
         "data_status_counts": data_status_counts,
         "calendar_scheduled": calendar_counts[CalendarStatus.SCHEDULED.value],
         "calendar_no_event": calendar_counts[CalendarStatus.NO_EVENT.value],
@@ -238,7 +264,7 @@ class RunResult:
     preview_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
     result_validation_status: ValidationStatus = ValidationStatus.UNCONFIRMED
     persistence_status: str = "not_saved"
-    validator_version: str = "phase1-validator-6"
+    validator_version: str = "phase1-validator-7"
     schema_version: str = "boatraceopenapi-v1"
     aggregation_version: str = "phase1-finding-groups-2"
     raw_payload_saved: bool = False
@@ -282,7 +308,7 @@ class RunResult:
             "venue_count": len(self.outcomes),
             "finding_total_occurrences": self.finding_total_occurrences,
             "finding_aggregates": [group.to_dict() for group in self.finding_aggregates],
-            "venue_summary": summarize_venue_outcomes(self.outcomes),
+            "venue_summary": summarize_venue_outcomes(self.outcomes, self.fetch_status),
             "venues": [outcome.to_dict() for outcome in self.outcomes],
         }
 

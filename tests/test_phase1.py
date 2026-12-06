@@ -30,6 +30,7 @@ from boatrace_analyst.service import run_ingestion
 from boatrace_analyst.sources import DateJsonSource, dated_url
 from boatrace_analyst.validation import (
     ENTRY_SCHEMA, PREVIEW_RACER_SCHEMA, RESULT_RACER_SCHEMA,
+    FINISH_PLACE_NUMBERS, NON_FINISH_PLACE_NUMBERS, PLACE_NUMBER_CODES,
     VALIDATOR_VERSION, ValidationReport, aggregate_findings, validate_payload,
 )
 from boatrace_analyst.venues import VENUES
@@ -105,7 +106,7 @@ def report_venue_outcomes(codes: list[int | None]) -> list[VenueOutcome]:
         outcomes.append(VenueOutcome(
             venue_code=code,  # type: ignore[arg-type]
             venue_name=f"venue-{code}",
-            fetch_status=FetchStatus.FAILED if json_presence is JsonPresence.NOT_OBSERVED else FetchStatus.SUCCESS,
+            fetch_status=FetchStatus.SUCCESS,
             json_presence=json_presence,
             validation_status=validation_states[index % len(validation_states)],
             calendar_status=calendar_states[(index // len(calendar_states)) % len(calendar_states)],
@@ -211,19 +212,40 @@ class Phase1Tests(unittest.TestCase):
         self.assertEqual(opener.call_args.args[0].full_url, dated_url(TARGET))
 
     def test_transport_failure_is_not_json_absence(self) -> None:
+        source = FakeSource(error_code="network_error")
         with tempfile.TemporaryDirectory() as directory:
-            result = run_ingestion(self.config(Path(directory) / "history.ndjson"), source=FakeSource(error_code="network_error"))
+            result = run_ingestion(self.config(Path(directory) / "history.ndjson"), source=source)
+        self.assertEqual(source.call_count, 1)
         self.assertEqual(result.fetch_status, FetchStatus.FAILED)
         self.assertEqual({outcome.data_status for outcome in result.outcomes}, {DataStatus.FETCH_FAILED})
         self.assertEqual({outcome.json_presence for outcome in result.outcomes}, {JsonPresence.NOT_OBSERVED})
+        summary = result.to_dict()["venue_summary"]
+        self.assertEqual(summary["daily_json_fetch_status"], FetchStatus.FAILED.value)
+        self.assertEqual(summary["daily_json_request_count"], 1)
+        self.assertEqual(summary["daily_json_fetch_failed_affected_venue_count"], 24)
+        self.assertNotIn("fetch_failed", summary)
+        self.assertTrue(all("fetch_status" not in venue for venue in result.to_dict()["venues"]))
+        self.assertEqual(summary["json_presence_counts"][JsonPresence.NOT_OBSERVED.value], 24)
+        self.assertEqual(summary["calendar_status_counts"][CalendarStatus.UNCONFIRMED.value], 24)
+        self.assertEqual(summary["matrix_total"], 24)
 
     def test_data_status_success_means_json_presence_even_if_validation_is_invalid(self) -> None:
         raw = valid_payload(target=date(2026, 11, 26))
+        source = FakeSource(raw)
         with tempfile.TemporaryDirectory() as directory:
-            result = run_ingestion(self.config(Path(directory) / "history.ndjson"), source=FakeSource(raw))
+            result = run_ingestion(self.config(Path(directory) / "history.ndjson"), source=source)
+        self.assertEqual(source.call_count, 1)
         outcome = next(item for item in result.outcomes if item.venue_code == 3)
         self.assertEqual(outcome.validation_status, ValidationStatus.INVALID)
         self.assertEqual(outcome.data_status, DataStatus.SUCCESS)
+        summary = result.to_dict()["venue_summary"]
+        self.assertEqual(summary["daily_json_fetch_status"], FetchStatus.SUCCESS.value)
+        self.assertEqual(summary["daily_json_request_count"], 1)
+        self.assertEqual(summary["daily_json_fetch_failed_affected_venue_count"], 0)
+        self.assertEqual(summary["json_presence_counts"][JsonPresence.PRESENT.value], 1)
+        self.assertEqual(summary["json_presence_counts"][JsonPresence.ABSENT.value], 23)
+        self.assertEqual(summary["calendar_status_counts"][CalendarStatus.UNCONFIRMED.value], 24)
+        self.assertEqual(summary["matrix_total"], 24)
 
     def test_absent_json_key_is_distinct_from_confirmed_no_event(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -348,6 +370,9 @@ class Phase1Tests(unittest.TestCase):
         self.assertEqual(summary["total_venues"], 24)
         self.assertTrue(summary["complete_24_venue_set"])
         self.assertEqual(summary["matrix_total"], 24)
+        self.assertEqual(summary["daily_json_fetch_status"], FetchStatus.SUCCESS.value)
+        self.assertEqual(summary["daily_json_request_count"], 1)
+        self.assertTrue(summary["venue_fetch_status_matches_daily_json"])
         self.assertEqual(summary["json_data_present"], 3)
         self.assertEqual(summary["json_data_absent"], 21)
         self.assertEqual(summary["data_status_counts"][DataStatus.SUCCESS.value], 3)
@@ -361,6 +386,9 @@ class Phase1Tests(unittest.TestCase):
         self.assertEqual(combinations["absent"]["scheduled"], 1)
         self.assertEqual(combinations["absent"]["no_event"], 1)
         self.assertEqual(combinations["absent"]["unconfirmed"], 19)
+        self.assertEqual(sum(summary["json_presence_counts"].values()), 24)
+        self.assertEqual(sum(summary["calendar_status_counts"].values()), 24)
+        self.assertEqual(sum(summary["data_status_counts"].values()), 24)
 
     def test_confirmed_no_event_does_not_overwrite_file_validation_result(self) -> None:
         document = json.loads(valid_payload(3))
@@ -435,7 +463,16 @@ class Phase1Tests(unittest.TestCase):
                 )
                 self.assertIn(
                     f"JSON収録状態: あり={summary['json_data_present']}, なし={summary['json_data_absent']}, "
-                    f"未観測={summary['json_not_observed']}; 取得失敗={summary['fetch_failed']}",
+                    f"未観測={summary['json_not_observed']}",
+                    output,
+                )
+                self.assertIn(
+                    f"日次JSON取得状態: `{summary['daily_json_fetch_status']}`"
+                    f"（日次JSON取得要求数={summary['daily_json_request_count']}）",
+                    output,
+                )
+                self.assertIn(
+                    f"日次JSON取得失敗の影響場数: {summary['daily_json_fetch_failed_affected_venue_count']}",
                     output,
                 )
                 self.assertIn(
@@ -546,7 +583,7 @@ class Phase1Tests(unittest.TestCase):
         self.assertFalse(any(item.severity is FindingSeverity.ERROR for item in racer_findings))
 
     def test_validator_version_defaults_are_in_sync(self) -> None:
-        self.assertEqual(VALIDATOR_VERSION, "phase1-validator-6")
+        self.assertEqual(VALIDATOR_VERSION, "phase1-validator-7")
         self.assertEqual(self.sample_run_result().validator_version, VALIDATOR_VERSION)
 
     def test_race_number_keys_require_canonical_strings_from_one_to_twelve(self) -> None:
@@ -641,6 +678,63 @@ class Phase1Tests(unittest.TestCase):
             for item in report.findings
         ))
         self.assertEqual(raw, original)
+
+    def test_place_number_codes_accept_only_defined_categorical_values(self) -> None:
+        self.assertEqual(PLACE_NUMBER_CODES, frozenset((*range(1, 17), 99)))
+        self.assertEqual(FINISH_PLACE_NUMBERS, frozenset(range(1, 7)))
+        self.assertEqual(NON_FINISH_PLACE_NUMBERS, PLACE_NUMBER_CODES - FINISH_PLACE_NUMBERS)
+
+        records = {
+            1: result_racer(1, 3, 0.12),
+            6: result_racer(6, 3, 0.12),
+            7: result_racer(7, 3, 0.12),
+            13: result_racer(13, 3, 0.12),
+            14: result_racer(14, 3, -0.02, "F.02"),
+            15: result_racer(15, 3, None, "L"),
+            16: result_racer(16, None, None, "欠"),
+            99: result_racer(99, 3, 0.12),
+        }
+        for code, racer in records.items():
+            with self.subTest(place_number=code):
+                report = validate_payload(with_result_racers({"3": racer}), TARGET)
+                path = "result.racers.3.place_number"
+                self.assertFalse(any(
+                    item.code == "invalid_place_number_code"
+                    and item.field_path.endswith(path)
+                    for item in report.findings
+                ))
+                self.assertFalse(any(
+                    item.code == "field_type_mismatch"
+                    and item.field_path.endswith(path)
+                    for item in report.findings
+                ))
+                self.assertNotEqual(report.validation_status, ValidationStatus.INVALID)
+                identified = any(
+                    item.code == "non_starter_identified" and item.actual_type == str(code)
+                    for item in report.findings
+                )
+                self.assertEqual(identified, code in {14, 15, 16})
+
+    def test_undefined_place_number_codes_are_errors_and_bool_is_not_integer(self) -> None:
+        for code in (0, 17, 98, 100):
+            with self.subTest(place_number=code):
+                report = validate_payload(with_result_racers({"3": result_racer(code, 3, 0.12)}), TARGET)
+                finding = next(
+                    item for item in report.findings
+                    if item.code == "invalid_place_number_code"
+                    and item.field_path.endswith("result.racers.3.place_number")
+                )
+                self.assertEqual(finding.severity, FindingSeverity.ERROR)
+                self.assertEqual(finding.actual_type, str(code))
+                self.assertEqual(report.validation_status, ValidationStatus.INVALID)
+
+        boolean_report = validate_payload(with_result_racers({"3": result_racer(True, 3, 0.12)}), TARGET)
+        self.assertTrue(any(
+            item.code == "field_type_mismatch"
+            and item.field_path.endswith("result.racers.3.place_number")
+            for item in boolean_report.findings
+        ))
+        self.assertFalse(any(item.code == "invalid_place_number_code" for item in boolean_report.findings))
 
     def test_place_number_14_identifies_flying_non_starter_as_info(self) -> None:
         report = validate_payload(with_result_racers({"3": result_racer(14, None, None, "F")}), TARGET)
@@ -824,6 +918,8 @@ class Phase1Tests(unittest.TestCase):
                        and item.field_path.endswith("result.racers.3.place_number"))
         self.assertEqual(finding.severity, FindingSeverity.UNCONFIRMED)
         self.assertFalse(any(item.code == "non_starter_identified" for item in report.findings))
+        self.assertFalse(any(item.code == "invalid_place_number_code" for item in report.findings))
+        self.assertNotEqual(report.validation_status, ValidationStatus.VALID)
 
     def test_result_non_starter_does_not_waive_preview_null_or_change_prediction_status(self) -> None:
         def with_preview_null(race: dict) -> None:
@@ -989,6 +1085,78 @@ class Phase1Tests(unittest.TestCase):
         allowed_paths = (".propeller", ".quantity", ".amount", ".label", ".remarks")
         self.assertFalse(any(f.code == "null_semantics_unconfirmed" and f.field_path.endswith(allowed_paths)
                              for f in report.findings))
+
+    def test_payout_amount_and_label_nulls_follow_v1_schema(self) -> None:
+        cases = (
+            ("null amount", {"combination": "1", "amount": None, "label": "不成立"}, "amount"),
+            ("null label", {"combination": "1", "amount": 100, "label": None}, "label"),
+        )
+        for name, payout, allowed_field in cases:
+            with self.subTest(case=name):
+                report = validate_payload(mutate_payload(
+                    lambda race: race["result"].update(payouts={"win": [payout]})
+                ), TARGET)
+                self.assertFalse(any(
+                    item.code == "null_semantics_unconfirmed"
+                    and item.field_path.endswith(f".payouts.win.0.{allowed_field}")
+                    for item in report.findings
+                ))
+                self.assertFalse(any(
+                    item.code == "field_type_mismatch"
+                    and item.field_path.endswith(f".payouts.win.0.{allowed_field}")
+                    for item in report.findings
+                ))
+
+    def test_payout_combination_null_and_legacy_missing_label_are_unconfirmed(self) -> None:
+        null_combination = validate_payload(mutate_payload(lambda race: race["result"].update(
+            payouts={"win": [{"combination": None, "amount": 100, "label": None}]}
+        )), TARGET)
+        self.assertTrue(any(
+            item.code == "null_semantics_unconfirmed"
+            and item.field_path.endswith(".payouts.win.0.combination")
+            for item in null_combination.findings
+        ))
+        self.assertNotEqual(null_combination.validation_status, ValidationStatus.VALID)
+
+        legacy_missing_label = validate_payload(mutate_payload(lambda race: race["result"].update(
+            payouts={"win": [{"combination": "1", "amount": 100}]}
+        )), TARGET)
+        self.assertTrue(any(
+            item.code == "field_missing"
+            and item.field_path.endswith(".payouts.win.0.label")
+            for item in legacy_missing_label.findings
+        ))
+
+    def test_multiple_same_bet_type_payouts_and_void_or_refund_are_not_inferred_as_wins(self) -> None:
+        def set_multiple_and_refund(race: dict) -> None:
+            race["result"].update(
+                payouts={"place": [
+                    {"combination": "1", "amount": 140, "label": None},
+                    {"combination": "3", "amount": 140, "label": None},
+                ], "win": [
+                    {"combination": "3", "amount": None, "label": "不成立"},
+                ]},
+                refunds=[3],
+            )
+
+        report = validate_payload(mutate_payload(set_multiple_and_refund), TARGET)
+        self.assertFalse(any(
+            item.severity is FindingSeverity.ERROR
+            and ".result.payouts." in item.field_path
+            for item in report.findings
+        ))
+        self.assertFalse(any(".result.payouts." in item.field_path for item in report.findings))
+        refund_findings = [item for item in report.findings if item.code == "refund_identified"]
+        self.assertEqual(len(refund_findings), 1)
+        self.assertEqual(refund_findings[0].actual_type, "3")
+        self.assertEqual(
+            len(report.document["programs"]["stadiums"]["3"]["races"]["1"]["result"]["payouts"]["place"]),
+            2,
+        )
+        self.assertEqual(
+            report.document["programs"]["stadiums"]["3"]["races"]["1"]["result"]["payouts"]["win"][0]["label"],
+            "不成立",
+        )
 
     def test_21504_findings_aggregate_without_count_loss(self) -> None:
         findings: list[ValidationFinding] = []
@@ -1484,6 +1652,29 @@ class Phase1Tests(unittest.TestCase):
             self.assertIn("開催予定は、実際にレースが開催された証明ではありません。", text)
             self.assertIn("mock://calendar/3", text)
             self.assertIn("mock evidence", text)
+
+    def test_cli_displays_daily_json_failure_and_affected_venues_without_per_venue_fetch_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            run_result = run_ingestion(
+                self.config(Path(directory) / "history.ndjson"),
+                source=FakeSource(error_code="network_error"),
+            )
+            summary_path = Path(directory) / "summary.md"
+            with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_path)}, clear=False):
+                cli._write_github_summary(run_result.to_dict())
+            output = summary_path.read_text(encoding="utf-8")
+
+        self.assertIn("日次JSON取得状態: `failed`（日次JSON取得要求数=1）", output)
+        self.assertIn("日次JSON取得失敗の影響場数: 24", output)
+        self.assertIn("場別DataStatus内訳（取得試行回数ではありません）", output)
+        self.assertIn("JSON収録状態: あり=0, なし=0, 未観測=24", output)
+        self.assertIn("| not_observed | 0 | 0 | 24 |", output)  # calendar-unconfirmed remains separate
+        self.assertNotIn("24場の取得状態", output)
+        self.assertNotIn("| 場コード | 場名 | 取得 |", output)
+        self.assertNotIn("fetch_status", output)
+        self.assertEqual(
+            output.count("| not_observed | unconfirmed | unconfirmed | — |"), 24
+        )
 
     def test_workflow_is_manual_only_keeps_artifact_on_nonzero_and_retains_30_days(self) -> None:
         workflow = (REPOSITORY_ROOT / ".github" / "workflows" / "phase1-ingestion.yml").read_text(encoding="utf-8")

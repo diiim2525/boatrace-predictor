@@ -1,4 +1,4 @@
-"""Construct one independent result row for each of the 24 venues."""
+"""Map one nationwide daily JSON response to an independent row for each venue."""
 
 from __future__ import annotations
 
@@ -26,13 +26,15 @@ def build_venue_outcomes(
         if isinstance(programs, dict) and isinstance(programs.get("stadiums"), dict):
             stadiums = programs["stadiums"]
 
+    daily_fetch_status = response.fetch_status
+    # This single response status is shared across the venue rows; it is not 24 fetch attempts.
     for venue in VENUES:
         calendar_status, calendar_source, calendar_evidence = calendar_provider.status_for(
             venue.code, target_date
         )
         calendar_status = CalendarStatus(calendar_status)
         findings: list[ValidationFinding] = []
-        if response.fetch_status is FetchStatus.FAILED:
+        if daily_fetch_status is FetchStatus.FAILED:
             findings = []
             outcomes.append(VenueOutcome(
                 venue.code, venue.name, FetchStatus.FAILED, JsonPresence.NOT_OBSERVED,

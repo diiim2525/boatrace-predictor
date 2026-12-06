@@ -19,7 +19,7 @@ from .models import (
 from .venues import VENUE_BY_CODE
 
 
-VALIDATOR_VERSION = "phase1-validator-6"
+VALIDATOR_VERSION = "phase1-validator-7"
 SCHEMA_VERSION = "boatraceopenapi-v1"
 AGGREGATION_VERSION = "phase1-finding-groups-2"
 VALID_RACE_KEYS = frozenset(str(number) for number in range(1, 13))
@@ -81,11 +81,16 @@ RESULT_RACER_SCHEMA = {
     "place_number_source": "string", "number": "integer", "number_source": "string", "name": "string",
 }
 PAYOUT_SCHEMA = {"combination": "string", "amount": "integer", "label": "string"}
-NON_STARTER_REASONS = {
-    14: "フライング欠場",
-    15: "出遅れ欠場",
-    16: "欠場",
+PLACE_NUMBER_CODE_MEANINGS = {
+    1: "1着", 2: "2着", 3: "3着", 4: "4着", 5: "5着", 6: "6着",
+    7: "妨害失格", 8: "エンスト失格", 9: "転覆失格", 10: "落水失格",
+    11: "沈没失格", 12: "不完走失格", 13: "失格", 14: "フライング欠場",
+    15: "出遅れ欠場", 16: "欠場", 99: "その他",
 }
+PLACE_NUMBER_CODES = frozenset(PLACE_NUMBER_CODE_MEANINGS)
+FINISH_PLACE_NUMBERS = frozenset(range(1, 7))
+NON_FINISH_PLACE_NUMBERS = PLACE_NUMBER_CODES - FINISH_PLACE_NUMBERS
+NON_STARTER_REASONS = {code: PLACE_NUMBER_CODE_MEANINGS[code] for code in (14, 15, 16)}
 
 @dataclass
 class ValidationReport:
@@ -329,6 +334,7 @@ def _validate_racer_map(
             continue
         _validate_fields(racer, schema, racer_path, findings, venue_code, race_number, parent_kind)
         if parent_kind == "result_racer":
+            _validate_place_number_code(racer, racer_path, findings, venue_code, race_number)
             _identify_result_non_starter(racer, racer_path, findings, venue_code, race_number)
         _check_identity(racer, "entry_number", entry_number, racer_path, findings, venue_code, race_number)
 
@@ -463,6 +469,7 @@ def _identify_result_non_starter(
                 expected="negative number",
                 actual=str(start_timing),
             ))
+
     elif place_number == 15:
         fields_requiring_null = ("start_timing",)
     else:  # place_number == 16
@@ -481,6 +488,30 @@ def _identify_result_non_starter(
                 expected="null",
                 actual=_json_type(racer[field_name]),
             ))
+
+
+def _validate_place_number_code(
+    racer: dict[str, Any],
+    racer_path: str,
+    findings: list[ValidationFinding],
+    venue_code: int,
+    race_number: int,
+) -> None:
+    """Validate v1 place_number as a categorical code, never an ordinal rank."""
+    value = racer.get("place_number")
+    if type(value) is not int or value in PLACE_NUMBER_CODES:
+        return
+    findings.append(_finding(
+        FindingScope.FIELD,
+        FindingSeverity.ERROR,
+        "invalid_place_number_code",
+        f"{racer_path}.place_number",
+        "place_number must be a code defined by the v1 code table",
+        venue_code=venue_code,
+        race_number=race_number,
+        expected="one of 1..16 or 99",
+        actual=str(value),
+    ))
 
 
 def _validate_refunds(value: Any, path: str, findings: list[ValidationFinding], venue_code: int, race_number: int) -> None:
