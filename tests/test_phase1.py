@@ -30,7 +30,8 @@ from boatrace_analyst.service import run_ingestion
 from boatrace_analyst.sources import DateJsonSource, dated_url
 from boatrace_analyst.validation import (
     ENTRY_SCHEMA, PREVIEW_RACER_SCHEMA, RESULT_RACER_SCHEMA,
-    FINISH_PLACE_NUMBERS, NON_FINISH_PLACE_NUMBERS, PLACE_NUMBER_CODES,
+    FINISH_PLACE_NUMBERS, NON_FINISH_PLACE_NUMBERS, OTHER_PLACE_NUMBER_CODES,
+    PLACE_NUMBER_CODES,
     VALIDATOR_VERSION, ValidationReport, aggregate_findings, validate_payload,
 )
 from boatrace_analyst.venues import VENUES
@@ -682,7 +683,12 @@ class Phase1Tests(unittest.TestCase):
     def test_place_number_codes_accept_only_defined_categorical_values(self) -> None:
         self.assertEqual(PLACE_NUMBER_CODES, frozenset((*range(1, 17), 99)))
         self.assertEqual(FINISH_PLACE_NUMBERS, frozenset(range(1, 7)))
-        self.assertEqual(NON_FINISH_PLACE_NUMBERS, PLACE_NUMBER_CODES - FINISH_PLACE_NUMBERS)
+        self.assertEqual(NON_FINISH_PLACE_NUMBERS, frozenset(range(7, 17)))
+        self.assertEqual(OTHER_PLACE_NUMBER_CODES, frozenset({99}))
+        self.assertEqual(
+            FINISH_PLACE_NUMBERS | NON_FINISH_PLACE_NUMBERS | OTHER_PLACE_NUMBER_CODES,
+            PLACE_NUMBER_CODES,
+        )
 
         records = {
             1: result_racer(1, 3, 0.12),
