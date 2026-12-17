@@ -67,13 +67,13 @@ class PostgresHistoryRepository:
                 for outcome in result.outcomes:
                     cursor.execute(
                         """INSERT INTO venue_acquisition_history
-                        (run_id, venue_code, target_date, observed_at, fetch_status,
+                        (run_id, venue_code, target_date, observed_at, daily_json_fetch_status,
                          json_presence, data_status, validation_status, calendar_status,
                          race_count, calendar_source, calendar_evidence)
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                         (
                             result.run_id, outcome.venue_code, result.target_date,
-                            result.retrieved_at, outcome.fetch_status.value,
+                            result.retrieved_at, result.fetch_status.value,
                             outcome.json_presence.value, outcome.data_status.value,
                             outcome.validation_status.value, outcome.calendar_status.value,
                             outcome.race_count, outcome.calendar_source, outcome.calendar_evidence,

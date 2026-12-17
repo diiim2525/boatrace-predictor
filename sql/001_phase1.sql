@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS venue_acquisition_history (
     venue_code SMALLINT NOT NULL REFERENCES venue_master(venue_code),
     target_date DATE NOT NULL,
     observed_at TIMESTAMPTZ NOT NULL,
-    fetch_status TEXT NOT NULL CHECK (fetch_status IN ('not_attempted', 'success', 'failed')),
+    daily_json_fetch_status TEXT NOT NULL CHECK (daily_json_fetch_status IN ('not_attempted', 'success', 'failed')),
     json_presence TEXT NOT NULL CHECK (json_presence IN ('present', 'absent', 'not_observed')),
     data_status TEXT NOT NULL CHECK (data_status IN ('not_attempted', 'fetch_failed', 'json_absent', 'success', 'invalid')),
     validation_status TEXT NOT NULL CHECK (validation_status IN ('valid', 'invalid', 'unconfirmed')),
@@ -104,6 +104,40 @@ CREATE TABLE IF NOT EXISTS venue_acquisition_history (
     calendar_evidence TEXT,
     UNIQUE (run_id, venue_code)
 );
+
+-- Rename the legacy per-venue column without rewriting or discarding its recorded values.
+-- If both columns exist, stop instead of guessing which history should be authoritative.
+DO $$
+DECLARE
+    has_legacy_fetch_status BOOLEAN;
+    has_daily_json_fetch_status BOOLEAN;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'venue_acquisition_history'
+          AND column_name = 'fetch_status'
+    ) INTO has_legacy_fetch_status;
+    SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'venue_acquisition_history'
+          AND column_name = 'daily_json_fetch_status'
+    ) INTO has_daily_json_fetch_status;
+
+    IF has_legacy_fetch_status AND has_daily_json_fetch_status THEN
+        RAISE EXCEPTION 'Both venue fetch-status columns exist; reconcile them before migration';
+    ELSIF has_legacy_fetch_status THEN
+        ALTER TABLE venue_acquisition_history
+            RENAME COLUMN fetch_status TO daily_json_fetch_status;
+    ELSIF NOT has_daily_json_fetch_status THEN
+        RAISE EXCEPTION
+            'Neither legacy fetch_status nor daily_json_fetch_status exists; reconcile the schema before migration';
+    END IF;
+END $$;
+
+COMMENT ON COLUMN venue_acquisition_history.daily_json_fetch_status IS
+    'Status of the single daily JSON request for this run; venue-level state is stored in json_presence and data_status.';
 
 CREATE INDEX IF NOT EXISTS venue_history_by_target
     ON venue_acquisition_history (target_date, venue_code, observed_at DESC);

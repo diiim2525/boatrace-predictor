@@ -1315,6 +1315,43 @@ class Phase1Tests(unittest.TestCase):
             self.assertEqual(info_parameters[2], FindingSeverity.INFO.value)
             self.assertEqual(json.loads(info_parameters[5])["severity"], FindingSeverity.INFO.value)
 
+    def test_postgres_venue_history_separates_daily_fetch_from_venue_state(self) -> None:
+        enabled = {"DATABASE_URL": FAKE_DATABASE_URL, "PHASE1_DB_WRITE_ENABLED": "true"}
+        outcome = VenueOutcome(
+            venue_code=3,
+            venue_name="江戸川",
+            fetch_status=FetchStatus.SUCCESS,
+            json_presence=JsonPresence.PRESENT,
+            validation_status=ValidationStatus.VALID,
+            race_count=12,
+        )
+        result = self.sample_run_result()
+        result.fetch_status = FetchStatus.FAILED
+        result.outcomes = [outcome]
+
+        connection = Mock()
+        cursor = Mock()
+        connection.__enter__ = Mock(return_value=connection)
+        connection.__exit__ = Mock(return_value=False)
+        connection.cursor.return_value.__enter__ = Mock(return_value=cursor)
+        connection.cursor.return_value.__exit__ = Mock(return_value=False)
+        with patch.dict(os.environ, enabled, clear=True):
+            repository = PostgresHistoryRepository(FAKE_DATABASE_URL)
+            with patch.object(repository, "_connect", return_value=connection):
+                self.assertEqual(repository.append(result, None), "postgres_saved")
+
+        daily_json_sql, daily_json_parameters = cursor.execute.call_args_list[0].args
+        self.assertIn("INSERT INTO ingestion_runs", daily_json_sql)
+        self.assertIn("fetch_status", daily_json_sql)
+        self.assertEqual(daily_json_parameters[5], FetchStatus.FAILED.value)
+
+        venue_sql, venue_parameters = cursor.execute.call_args_list[1].args
+        self.assertIn("daily_json_fetch_status", venue_sql)
+        self.assertNotIn("(run_id, venue_code, target_date, observed_at, fetch_status,", venue_sql)
+        self.assertEqual(venue_parameters[4], FetchStatus.FAILED.value)
+        self.assertEqual(venue_parameters[5], JsonPresence.PRESENT.value)
+        self.assertEqual(venue_parameters[6], DataStatus.SUCCESS.value)
+
     def test_disabled_write_flag_keeps_repository_on_local_ndjson(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "history.ndjson"
@@ -1485,10 +1522,11 @@ class Phase1Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             runner_temp = Path(directory) / "runner-temp"
             raw_dir = runner_temp / "phase1-output"
-            artifact_name = "phase1-run-123456"
+            artifact_name = "phase1-run-123456-1"
             values = {
                 "GITHUB_ACTIONS": "true", "RUNNER_TEMP": str(runner_temp),
-                "GITHUB_RUN_ID": "123456", "PHASE1_ARTIFACT_NAME": artifact_name,
+                "GITHUB_RUN_ID": "123456", "GITHUB_RUN_ATTEMPT": "1",
+                "PHASE1_ARTIFACT_NAME": artifact_name,
                 "PHASE1_ARTIFACT_DATA_DIR": str(raw_dir),
                 "PHASE1_RAW_DATA_DIR": str(raw_dir),
                 "PHASE1_RAW_DATA_REF": f"artifact://{artifact_name}",
@@ -1510,10 +1548,48 @@ class Phase1Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "require a GitHub Actions runner"):
                 AppConfig.from_environment(TARGET, values)
 
+    def test_artifact_name_changes_with_run_attempt_and_rejects_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runner_temp = Path(directory) / "runner-temp"
+            raw_dir = runner_temp / "phase1-output"
+            values = {
+                "GITHUB_ACTIONS": "true", "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_RUN_ID": "123456", "GITHUB_RUN_ATTEMPT": "1",
+                "PHASE1_ARTIFACT_NAME": "phase1-run-123456-1",
+                "PHASE1_ARTIFACT_DATA_DIR": str(raw_dir),
+                "PHASE1_RAW_DATA_DIR": str(raw_dir),
+                "PHASE1_RAW_DATA_REF": "artifact://phase1-run-123456-1",
+            }
+            initial = AppConfig.from_environment(TARGET, values)
+            self.assertEqual(initial.raw_data_ref, "artifact://phase1-run-123456-1")
+
+            rerun_values = dict(values)
+            rerun_values.update({
+                "GITHUB_RUN_ATTEMPT": "2",
+                "PHASE1_ARTIFACT_NAME": "phase1-run-123456-2",
+                "PHASE1_RAW_DATA_REF": "artifact://phase1-run-123456-2",
+            })
+            rerun = AppConfig.from_environment(TARGET, rerun_values)
+            self.assertEqual(rerun.raw_data_ref, "artifact://phase1-run-123456-2")
+            self.assertNotEqual(initial.raw_data_ref, rerun.raw_data_ref)
+
+            rerun_values["PHASE1_RAW_DATA_REF"] = "artifact://phase1-run-123456-1"
+            with self.assertRaisesRegex(ValueError, "artifact name does not match"):
+                AppConfig.from_environment(TARGET, rerun_values)
+
+            rerun_values["PHASE1_RAW_DATA_REF"] = "artifact://phase1-run-123456-2"
+            rerun_values["GITHUB_RUN_ATTEMPT"] = "0"
+            with self.assertRaisesRegex(ValueError, "positive numeric values"):
+                AppConfig.from_environment(TARGET, rerun_values)
+
+            del rerun_values["GITHUB_RUN_ATTEMPT"]
+            with self.assertRaisesRegex(ValueError, "require a GitHub Actions runner"):
+                AppConfig.from_environment(TARGET, rerun_values)
+
     def test_artifact_reference_resolves_payload_relative_to_downloaded_artifact(self) -> None:
         payload = b"artifact raw snapshot"
         digest = hashlib.sha256(payload).hexdigest()
-        artifact_name = "phase1-run-123456"
+        artifact_name = "phase1-run-123456-1"
         with tempfile.TemporaryDirectory() as directory:
             extracted_root = Path(directory) / "downloaded-artifact"
             raw_path = extracted_root / "raw" / f"{digest}.json.gz"
@@ -1689,8 +1765,14 @@ class Phase1Tests(unittest.TestCase):
         self.assertIn("if: always()", workflow)
         self.assertIn("continue-on-error: true", workflow)
         self.assertIn("PHASE1_RAW_DATA_DIR", workflow)
-        self.assertIn("PHASE1_RAW_DATA_REF: artifact://phase1-run-${{ github.run_id }}", workflow)
-        self.assertIn("PHASE1_ARTIFACT_NAME: phase1-run-${{ github.run_id }}", workflow)
+        self.assertIn(
+            "PHASE1_RAW_DATA_REF: artifact://phase1-run-${{ github.run_id }}-${{ github.run_attempt }}",
+            workflow,
+        )
+        self.assertIn(
+            "PHASE1_ARTIFACT_NAME: phase1-run-${{ github.run_id }}-${{ github.run_attempt }}",
+            workflow,
+        )
         self.assertIn("PHASE1_ARTIFACT_DATA_DIR: ${{ runner.temp }}/phase1-output", workflow)
         self.assertIn("name: ${{ env.PHASE1_ARTIFACT_NAME }}", workflow)
         self.assertIn("path: ${{ env.PHASE1_ARTIFACT_DATA_DIR }}", workflow)
@@ -1732,6 +1814,26 @@ class Phase1Tests(unittest.TestCase):
         self.assertNotRegex(schema, r"UPDATE\s+validation_findings\s+SET")
         self.assertNotRegex(schema, r"DELETE\s+FROM\s+validation_findings")
         self.assertGreaterEqual(schema.count("DROP TRIGGER IF EXISTS"), 3)
+
+    def test_venue_daily_fetch_status_migration_renames_legacy_column_idempotently(self) -> None:
+        schema = (REPOSITORY_ROOT / "sql" / "001_phase1.sql").read_text(encoding="utf-8")
+        self.assertIn(
+            "daily_json_fetch_status TEXT NOT NULL CHECK (daily_json_fetch_status IN ('not_attempted', 'success', 'failed'))",
+            schema,
+        )
+        self.assertIn("has_legacy_fetch_status BOOLEAN", schema)
+        self.assertIn("has_daily_json_fetch_status BOOLEAN", schema)
+        self.assertIn("IF has_legacy_fetch_status AND has_daily_json_fetch_status THEN", schema)
+        self.assertIn("RENAME COLUMN fetch_status TO daily_json_fetch_status", schema)
+        self.assertIn("Both venue fetch-status columns exist", schema)
+        self.assertIn(
+            "Neither legacy fetch_status nor daily_json_fetch_status exists; reconcile the schema before migration",
+            schema,
+        )
+        self.assertNotIn("ADD COLUMN daily_json_fetch_status", schema)
+        self.assertIn("COMMENT ON COLUMN venue_acquisition_history.daily_json_fetch_status", schema)
+        self.assertNotRegex(schema, r"UPDATE\s+venue_acquisition_history\s+SET")
+        self.assertNotRegex(schema, r"DROP\s+COLUMN\s+fetch_status")
 
 
 if __name__ == "__main__":

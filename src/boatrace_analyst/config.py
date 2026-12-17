@@ -157,17 +157,22 @@ def raw_data_reference(
                 raise ValueError("PHASE1_RAW_DATA_REF must identify one Actions artifact root")
             runner_temp = values.get("RUNNER_TEMP", "").strip()
             run_id = values.get("GITHUB_RUN_ID", "").strip()
+            run_attempt = values.get("GITHUB_RUN_ATTEMPT", "").strip()
             configured_artifact_name = values.get("PHASE1_ARTIFACT_NAME", "").strip()
             configured_artifact_dir = values.get("PHASE1_ARTIFACT_DATA_DIR", "").strip()
             if (
                 values.get("GITHUB_ACTIONS", "").strip().lower() != "true"
                 or not runner_temp
                 or not run_id
+                or not run_attempt
                 or not configured_artifact_name
                 or not configured_artifact_dir
             ):
                 raise ValueError("artifact: raw-data references require a GitHub Actions runner")
-            if artifact_name != configured_artifact_name or artifact_name != f"phase1-run-{run_id}":
+            if not re.fullmatch(r"[1-9][0-9]*", run_id) or not re.fullmatch(r"[1-9][0-9]*", run_attempt):
+                raise ValueError("GitHub run ID and attempt must be positive numeric values")
+            expected_artifact_name = f"phase1-run-{run_id}-{run_attempt}"
+            if artifact_name != configured_artifact_name or artifact_name != expected_artifact_name:
                 raise ValueError("PHASE1_RAW_DATA_REF artifact name does not match the uploaded run artifact")
             artifact_dir = Path(configured_artifact_dir).expanduser().resolve()
             if artifact_dir != resolved:

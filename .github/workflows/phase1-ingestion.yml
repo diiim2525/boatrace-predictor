@@ -22,9 +22,9 @@ jobs:
       PHASE1_TARGET_DATE: ${{ inputs.target_date }}
       PHASE1_LOCAL_HISTORY_PATH: ${{ runner.temp }}/phase1-output/history.ndjson
       PHASE1_RAW_DATA_DIR: ${{ runner.temp }}/phase1-output
-      PHASE1_ARTIFACT_NAME: phase1-run-${{ github.run_id }}
+      PHASE1_ARTIFACT_NAME: phase1-run-${{ github.run_id }}-${{ github.run_attempt }}
       PHASE1_ARTIFACT_DATA_DIR: ${{ runner.temp }}/phase1-output
-      PHASE1_RAW_DATA_REF: artifact://phase1-run-${{ github.run_id }}
+      PHASE1_RAW_DATA_REF: artifact://phase1-run-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out selected ref
         uses: actions/checkout@v4
