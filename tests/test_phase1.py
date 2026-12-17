@@ -1761,6 +1761,7 @@ class Phase1Tests(unittest.TestCase):
     def test_workflow_is_manual_only_keeps_artifact_on_nonzero_and_retains_30_days(self) -> None:
         workflow = (REPOSITORY_ROOT / ".github" / "workflows" / "phase1-ingestion.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", workflow)
+        self.assertNotIn("\n  push:\n", workflow)
         self.assertIn("retention-days: 30", workflow)
         self.assertIn("if: always()", workflow)
         self.assertIn("continue-on-error: true", workflow)
@@ -1773,7 +1774,7 @@ class Phase1Tests(unittest.TestCase):
             "PHASE1_ARTIFACT_NAME: phase1-run-${{ github.run_id }}-${{ github.run_attempt }}",
             workflow,
         )
-        self.assertIn("PHASE1_ARTIFACT_DATA_DIR: ${{ runner.temp }}/phase1-output", workflow)
+        self.assertIn("PHASE1_ARTIFACT_DATA_DIR: ${{ github.workspace }}/.phase1-output", workflow)
         self.assertIn("name: ${{ env.PHASE1_ARTIFACT_NAME }}", workflow)
         self.assertIn("path: ${{ env.PHASE1_ARTIFACT_DATA_DIR }}", workflow)
         self.assertIn("local_saved|postgres_saved", workflow)
